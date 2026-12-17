@@ -1,3 +1,4 @@
+import { IsISO31661Alpha2, ValidateIf } from 'class-validator';
 import {
   IsString,
   IsOptional,
@@ -8,6 +9,10 @@ import {
 } from 'class-validator';
 
 export class CompleteProfileDto {
+  @ValidateIf((_, value) => value !== undefined)
+  @IsISO31661Alpha2()
+  countryCode?: string;
+
   @IsString()
   @Length(3, 20, { message: 'اسم المستخدم يجب أن يكون بين 3 و 20 حرفاً' })
   @Matches(/^[a-z0-9_]+$/, {

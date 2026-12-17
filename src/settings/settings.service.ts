@@ -1,10 +1,11 @@
 import { Injectable, NotFoundException, ConflictException, OnModuleInit } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import { Model } from 'mongoose';
+import { ClientSession, Model } from 'mongoose';
 import { Setting } from './schemas/setting.schema';
 import { CreateSettingDto } from './dto/create-setting.dto';
 import { UpdateSettingDto } from './dto/update-setting.dto';
 import { BRAND } from '../config/brand';
+import { DEFAULT_PK_ROLLOUT, PK_VIDEO_ROLLOUT_KEY } from '../broadcasts/pk-rollout';
 
 @Injectable()
 export class SettingsService implements OnModuleInit {
@@ -42,6 +43,23 @@ export class SettingsService implements OnModuleInit {
         key: 'coin_exchange_rate',
         value: 100,
         description: 'Coins per 1 USD for payout/calculations',
+      },
+      {
+        key: 'withdrawal_policy',
+        value: {
+          enabled: false,
+          currency: 'USD',
+          diamondsPerUsd: 1000,
+          minimumDiamonds: 5000,
+          maximumUsdCents: 50000,
+          dailyLimitUsdCents: 100000,
+          monthlyLimitUsdCents: 500000,
+          feeBps: 0,
+          settlementDays: 7,
+          maxOpenRequests: 1,
+          requireVerifiedAccount: true,
+        },
+        description: 'Cash withdrawal policy. Withdrawals stay disabled until approved by the platform.',
       },
       {
         key: 'coin_packages',
@@ -116,9 +134,11 @@ export class SettingsService implements OnModuleInit {
     return this.settingModel.find().exec();
   }
 
-  async findByKey(key: string): Promise<Setting> {
-    const setting = await this.settingModel.findOne({ key }).exec();
+  async findByKey(key: string, session?: ClientSession): Promise<Setting> {
+    const setting = await this.settingModel.findOne({ key }).session(session ?? null).exec();
     if (!setting) {
+      if (key === 'pk_video_rules_version') return { key, value: 0, description: 'Video PK rules version' } as any;
+      if (key === PK_VIDEO_ROLLOUT_KEY) return { key, value: { ...DEFAULT_PK_ROLLOUT }, description: 'Video PK rollout' } as any;
       // Fallback for economy keys if not yet in DB
       if (key === 'diamond_exchange_rate') {
         return { key, value: 10, description: 'Default diamond exchange rate' } as any;

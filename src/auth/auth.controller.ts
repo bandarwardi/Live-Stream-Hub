@@ -9,13 +9,13 @@ import {
   HttpCode,
   HttpStatus,
   Delete,
+  BadRequestException,
 } from '@nestjs/common';
 import { AuthService } from './auth.service';
 import { JwtAuthGuard } from './guards/jwt-auth.guard';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { AuthGuard } from '@nestjs/passport';
 import { UsersService } from '../users/users.service';
-import { NotFoundException } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 import { CompleteProfileDto } from './dto/complete-profile.dto';
 
@@ -37,6 +37,15 @@ export class AuthController {
   @Post('firebase')
   firebaseLogin(@Body('token') token: string) {
     return this.authService.firebaseLogin(token);
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Throttle({ default: { limit: 5, ttl: 60000 } })
+  @HttpCode(HttpStatus.OK)
+  @Post('link-provider')
+  linkFirebaseProvider(@CurrentUser() user: any, @Body('token') token: string) {
+    if (!token) throw new BadRequestException('Firebase token is required');
+    return this.authService.linkFirebaseProvider(user.userId, token);
   }
 
   @UseGuards(JwtAuthGuard)
@@ -69,6 +78,6 @@ export class AuthController {
   @Delete('account')
   async deleteAccount(@CurrentUser() user: any) {
     await this.usersService.softDeleteUser(user.userId);
-    return { success: true, message: 'تم حذف الحساب بنجاح' };
+    return { success: true, message: 'تم تعطيل الحساب، وستُحذف بياناته نهائيًا بعد 7 أيام. يمكنك استعادته بتسجيل الدخول خلال المهلة.' };
   }
 }

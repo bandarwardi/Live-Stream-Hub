@@ -38,6 +38,5 @@ export class Level extends Document {
 }
 
 export const LevelSchema = SchemaFactory.createForClass(Level);
-LevelSchema.index({ level: 1 });
 LevelSchema.index({ minXP: 1, maxXP: 1 });
 

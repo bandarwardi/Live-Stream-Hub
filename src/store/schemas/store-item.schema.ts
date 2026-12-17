@@ -12,8 +12,11 @@ export class StoreItem extends Document {
   @Prop({ required: true, min: 1 })
   price: number; // Price in coins
 
-  @Prop({ required: true, min: 1 })
-  durationDays: number; // Duration of the item's effect when bought
+  @Prop({ type: Number, min: 0, default: 30 })
+  durationDays: number; // Zero is allowed only for permanent products
+
+  @Prop({ type: Boolean, default: false })
+  isPermanent: boolean;
 
   @Prop({ required: true })
   imageUrl: string;
@@ -26,6 +29,9 @@ export class StoreItem extends Document {
 
   @Prop({ default: true })
   isActive: boolean;
+
+  @Prop({ default: false })
+  isArchived: boolean;
 }
 
 export const StoreItemSchema = SchemaFactory.createForClass(StoreItem);

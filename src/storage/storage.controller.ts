@@ -20,12 +20,28 @@ export class StorageController {
 
   @UseGuards(JwtAuthGuard)
   @Post('upload')
-  @UseInterceptors(FileInterceptor('file'))
+  @UseInterceptors(
+    FileInterceptor('file', {
+      limits: { fileSize: 50 * 1024 * 1024 },
+      fileFilter: (_request, file, callback) => {
+        const allowedTypes = new Set([
+          'image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/heic', 'image/heif',
+          'video/mp4', 'video/quicktime', 'video/webm',
+          'audio/mp4', 'audio/aac', 'audio/mpeg', 'audio/wav', 'audio/webm', 'audio/3gpp',
+        ]);
+        if (!allowedTypes.has(file.mimetype)) {
+          callback(new BadRequestException('Unsupported media type'), false);
+          return;
+        }
+        callback(null, true);
+      },
+    }),
+  )
   async uploadMedia(@UploadedFile() file: Express.Multer.File) {
     if (!file) {
       throw new BadRequestException('No file provided');
     }
-    // Limit file size (e.g. 50MB for video/audio)
+    // Keep this guard as a second check in addition to Multer's pre-buffer limit.
     if (file.size > 50 * 1024 * 1024) {
       throw new BadRequestException('File is too large (max 50MB)');
     }

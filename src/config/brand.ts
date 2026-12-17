@@ -5,16 +5,16 @@
  */
 
 export const BRAND = {
-  "name": "Fox",
-  "fullName": "Fox Live",
-  "arabicName": "Fox",
-  "shortArabicName": "Fox",
-  "slug": "fox",
-  "scheme": "fox",
-  "initial": "F",
-  "wordmark": "FOX",
+  "name": "Vox Fans",
+  "fullName": "Vox Fans Live",
+  "arabicName": "فوكس فانز | Vox Fans",
+  "shortArabicName": "فوكس فانز",
+  "slug": "voxfans",
+  "scheme": "voxfans",
+  "initial": "V",
+  "wordmark": "VOX FANS",
   "tagline": "Live Streaming & Social Community",
-  "supportEmail": "support@fox.live"
+  "supportEmail": "support@voxfans.live"
 } as const;
 
 export default BRAND;

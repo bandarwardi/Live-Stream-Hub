@@ -1,3 +1,4 @@
+import { isISO31661Alpha2 } from 'class-validator';
 import {
   Controller,
   Get,
@@ -23,6 +24,7 @@ import { AdminAuthGuard } from '../auth/guards/admin-auth.guard';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { StorageService } from '../storage/storage.service';
 import { FileInterceptor } from '@nestjs/platform-express';
+import { Types } from 'mongoose';
 
 @Controller('users')
 export class UsersController {
@@ -57,7 +59,32 @@ export class UsersController {
   @UseGuards(JwtAuthGuard)
   @Get('me')
   async getProfile(@CurrentUser() user: any) {
-    return this.usersService.findById(user.userId);
+    const profile = await this.usersService.findById(user.userId);
+    if (!profile) throw new NotFoundException('User not found');
+    const inventory = await this.usersService.getInventorySnapshot(user.userId);
+    const [followerCount, followingCount] = await Promise.all([
+      this.followsService.getFollowersCount(user.userId),
+      this.followsService.getFollowingCount(user.userId),
+    ]);
+    const appearance = await this.usersService.getAppearance(profile, inventory);
+    return { ...profile.toJSON(), inventory, ...appearance, followerCount, followingCount };
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Get('me/blocks/:targetUserId')
+  async getBlockStatus(@CurrentUser() user: any, @Param('targetUserId') targetUserId: string) {
+    return this.usersService.getBlockStatus(user.userId, targetUserId);
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Patch('me/blocks/:targetUserId')
+  async setBlockedUser(
+    @CurrentUser() user: any,
+    @Param('targetUserId') targetUserId: string,
+    @Body('blocked') blocked: boolean,
+  ) {
+    if (typeof blocked !== 'boolean') throw new BadRequestException('blocked must be a boolean');
+    return this.usersService.setBlockedUser(user.userId, targetUserId, blocked);
   }
 
   @UseGuards(JwtAuthGuard)
@@ -65,7 +92,10 @@ export class UsersController {
   async updateProfile(@CurrentUser() user: any, @Body() data: any) {
     // We allow updating displayName, bio, username, email
     // Phone and email can ONLY be updated via verification endpoints
-    const allowedFields = ['displayName', 'bio', 'username'];
+    if (data.countryCode !== undefined && (typeof data.countryCode !== 'string' || !isISO31661Alpha2(data.countryCode))) {
+      throw new BadRequestException('Invalid country code');
+    }
+    const allowedFields = ['displayName', 'bio', 'username', 'countryCode'];
     const updateData: any = {};
     for (const field of allowedFields) {
       if (data[field] !== undefined) {
@@ -128,14 +158,20 @@ export class UsersController {
 
   @Get(':id')
   async getUserProfile(@Param('id') id: string) {
+    if (!Types.ObjectId.isValid(id)) throw new BadRequestException('Invalid user ID');
     const user = await this.usersService.findById(id);
-    if (!user) throw new NotFoundException('User not found');
+    if (!user || user.isDeleted || user.isBanned) throw new NotFoundException('User not found');
 
     const followerCount = await this.followsService.getFollowersCount(id);
     const followingCount = await this.followsService.getFollowingCount(id);
 
-    const userObj = user.toJSON();
-    return { ...userObj, followerCount, followingCount };
+    return {
+      _id: user._id, username: user.username, displayName: user.displayName,
+      avatarUrl: user.avatarUrl, coverUrl: user.coverUrl, bio: user.bio,
+      currentLevel: user.currentLevel, levelBadgeUrl: user.levelBadgeUrl,
+      activeFrame: user.activeFrame, followerCount, followingCount,
+      ...await this.usersService.getAppearance(user),
+    };
   }
 
   @UseGuards(JwtAuthGuard)

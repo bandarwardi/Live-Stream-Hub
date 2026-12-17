@@ -16,8 +16,13 @@ export class CreateStoreItemDto {
 
   @Type(() => Number)
   @IsNumber()
-  @Min(1)
+  @Min(0)
   durationDays: number;
+
+  @Transform(({ value }) => value === 'true' || value === true || value === '1' || value === 1)
+  @IsBoolean()
+  @IsOptional()
+  isPermanent?: boolean;
 
   @IsString()
   @IsIn(['frame', 'entry_effect', 'chat_bubble'])

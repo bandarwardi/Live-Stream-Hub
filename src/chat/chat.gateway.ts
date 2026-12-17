@@ -9,7 +9,7 @@ import {
   WsException,
 } from '@nestjs/websockets';
 import { Server, Socket } from 'socket.io';
-import { UseGuards, Logger } from '@nestjs/common';
+import { HttpException, UseGuards, Logger } from '@nestjs/common';
 import { WsJwtGuard } from './guards/ws-jwt.guard';
 import { ChatService } from './chat.service';
 import { BroadcastsService } from '../broadcasts/broadcasts.service';
@@ -18,13 +18,12 @@ import { UsersService } from '../users/users.service';
 import { ConversationsService } from './conversations.service';
 import { FirebaseService } from '../firebase/firebase.service';
 import { ConfigService } from '@nestjs/config';
-import { LevelsService } from '../levels/levels.service';
 import { VoiceRoomsService } from '../voice-rooms/voice-rooms.service';
-import { TransactionsService } from '../transactions/transactions.service';
-import { GiftsService } from '../gifts/gifts.service';
+import { comparePkContributions, TransactionsService } from '../transactions/transactions.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { NotificationType } from '../notifications/schemas/notification.schema';
 import { Types } from 'mongoose';
+import { randomUUID } from 'crypto';
 
 @WebSocketGateway({ cors: { origin: '*' } })
 export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
@@ -68,17 +67,53 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     private readonly usersService: UsersService,
     private readonly conversationsService: ConversationsService,
     private readonly firebaseService: FirebaseService,
-    private readonly levelsService: LevelsService,
     private readonly voiceRoomsService: VoiceRoomsService,
     private readonly transactionsService: TransactionsService,
-    private readonly giftsService: GiftsService,
     private readonly notificationsService: NotificationsService,
   ) {
+    this.transactionsService.onWalletChange = (ids, gift) => {
+      this.notifyWallets(...ids);
+      if (!gift) return;
+      const roomId = gift.referenceId;
+      if (gift.source === 'dm') {
+        for (const id of ids) this.server?.to('user-' + id).emit('giftRefunded', { conversationId: roomId });
+      } else if (gift.source === 'voice') {
+        const board = this.voiceRoomLeaderboards.get(roomId);
+        const entry = board?.get(String(gift.senderId));
+        if (entry) {
+          entry.totalCoins -= gift.totalCoins ?? 0;
+          if (entry.totalCoins <= 0) board?.delete(String(gift.senderId));
+        }
+        if (gift.pkId) void this.broadcastVoicePkState(roomId).catch(error => this.logger.warn(error.message));
+      } else if (gift.source === 'broadcast' && gift.pkId) {
+        const [a, b, start] = gift.pkId.split(':');
+        void this.broadcastsService.findById(roomId).then(live => {
+          const pk = live?.pk;
+          if (!pk || pk.status !== 'active' || pk.startedAt?.getTime() !== Number(start)) return;
+          const top = (side: string) => (pk.topGifters ?? []).filter(g => g.side === side)
+            .sort(comparePkContributions).slice(0, 3);
+          for (const id of [a, b]) {
+            this.server?.to(id).emit('pkScoreUpdated', {
+              battleId: pk.battleId?.toString(), revision: pk.revision, serverTime: new Date(),
+              scores: pk.scores, side: pk.pkRole, addedScore: -(gift.totalCoins ?? 0),
+            });
+            this.server?.to(id).emit('pkTopGiftersUpdated', {
+              battleId: pk.battleId?.toString(), revision: pk.revision, serverTime: new Date(),
+              hostA: top('hostA'), hostB: top('hostB'),
+            });
+          }
+        }).catch(error => this.logger.warn(error.message));
+      }
+    };
+    this.conversationsService.onConversationRead = (conversationId, readerId) => {
+      this.server?.to(`conv-${conversationId}`).emit('conversationRead', { conversationId, readerId });
+    };
     this.broadcastsService.onZombieCleanup = (broadcastIds) => {
       broadcastIds.forEach((id) => {
         this.server?.to(id).emit('broadcastEnded', { reason: 'timeout' });
       });
     };
+    this.broadcastsService.onPkInvitationClosed = (closed) => this.emitPkInvitationClosed(closed);
 
     this.broadcastsService.onBroadcastEnded = (
       broadcastId,
@@ -113,10 +148,19 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     };
 
     // PK Battle Global Callback: emits pkEnded to both broadcast rooms
-    this.broadcastsService.onPkEnded = (endResult) => {
+    this.broadcastsService.onPkEnded = (endResult, creditedUsers) => {
+      this.notifyWallets(...creditedUsers);
       if (endResult) {
         this.server?.to(endResult.broadcastIdA).emit('pkEnded', endResult);
         this.server?.to(endResult.broadcastIdB).emit('pkEnded', endResult);
+      }
+    };
+    this.broadcastsService.onPkRewardsPaid = (battle, creditedUsers) => {
+      this.notifyWallets(...creditedUsers);
+      if (battle.battleId && battle.broadcastIdA && battle.broadcastIdB) {
+        const status = { battleId: battle.battleId, rewardStatus: 'paid' };
+        this.server?.to(battle.broadcastIdA).emit('pkRewardStatus', status);
+        this.server?.to(battle.broadcastIdB).emit('pkRewardStatus', status);
       }
     };
 
@@ -153,10 +197,52 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     };
 
     this.voiceRoomsService.onSeatsUpdated = (roomId, seats) => {
+      void this.broadcastVoicePkState(roomId).catch(error => this.logger.warn(error.message));
       this.server?.to(`voice-${roomId}`).emit('seatsUpdated', {
         roomId,
         seats,
       });
+    };
+
+    this.voiceRoomsService.onRoomSettingsUpdated = (roomId, settings) => {
+      this.server?.to(`voice-${roomId}`).emit('voiceRoomSettingsUpdated', { roomId, settings });
+    };
+    this.voiceRoomsService.onRoomMusicUpdated = (roomId, music, musicRevision) => {
+      this.server?.to(`voice-${roomId}`).emit('voiceRoomMusicUpdated', { roomId, music, musicRevision });
+    };
+    this.voiceRoomsService.onRoomModeratorsUpdated = (roomId, moderators) => {
+      this.server?.to(`voice-${roomId}`).emit('voiceRoomModeratorsUpdated', { roomId, moderators });
+    };
+    this.voiceRoomsService.onRoomAccessChanged = (roomId, bannedUserId) => {
+      this.server?.to(`voice-${roomId}`).emit('voiceRoomSettingsUpdated', { roomId });
+      void (async () => {
+        const sockets = await this.server.in(`voice-${roomId}`).fetchSockets();
+        for (const socket of sockets) {
+          const userId = socket.data.user?.userId;
+          if (!userId) continue;
+          if (bannedUserId && userId !== bannedUserId) continue;
+          try { await this.voiceRoomsService.assertCanEnter(roomId, userId); }
+          catch {
+            socket.emit('voiceRoomAccessRevoked', { roomId });
+            socket.leave(`voice-${roomId}`);
+          }
+        }
+        this.updateVoiceRoomViewerCount(roomId);
+      })().catch(error => this.logger.warn(`Room access refresh failed: ${error.message}`));
+    };
+    this.voiceRoomsService.onRoomPkUpdated = (pk) => {
+      const payload = this.toVoiceRoomPkPayload(pk);
+      for (const roomId of [payload.roomA?._id, payload.roomB?._id]) {
+        if (roomId) this.server?.to(`voice-${roomId}`).emit('voiceRoomPkUpdated', payload);
+      }
+    };
+    this.voiceRoomsService.onRoomPkInvitation = (pk) => {
+      const payload = this.toVoiceRoomPkPayload(pk);
+      const roomId = payload.roomB?._id;
+      if (roomId) this.server?.to(`voice-${roomId}`).emit('voiceRoomPkInviteReceived', payload);
+      const hostId = payload.hostB?._id;
+      const socketId = hostId ? this.userSockets.get(hostId) : undefined;
+      if (socketId) this.server?.to(socketId).emit('voiceRoomPkInviteReceived', payload);
     };
 
     // Realtime Notifications Callback Hooks
@@ -167,6 +253,15 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       if (recipientId) {
         // Emitting to the room 'user-${recipientId}' ensures delivery to all of the user's active devices without duplicates
         this.server?.to(`user-${recipientId}`).emit('newNotification', notification);
+      }
+    };
+
+    this.notificationsService.onFinancialStateChanged = (event) => {
+      try {
+        this.server?.to(`user-${event.userId}`).emit('financialStateChanged', event);
+        if (event.refreshWallet) this.notifyWallets(event.userId);
+      } catch (error: any) {
+        this.logger.warn('Financial socket update failed: ' + error.message);
       }
     };
 
@@ -220,6 +315,12 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     this.logger.log(`Client disconnected: ${client.id}`);
     this.rateLimits.delete(client.id);
 
+    const disconnectedRoomId = client.data?.currentRoom as string | undefined;
+    if (disconnectedRoomId) {
+      client.data.currentRoom = null;
+      this.updateViewerCount(disconnectedRoomId);
+    }
+
     if (client.data?.user?.userId) {
       this.userSockets.delete(client.data.user.userId);
     }
@@ -231,14 +332,20 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       const { broadcastId } = broadcasterInfo;
       const TIMEOUT_MS = 3 * 60 * 1000; // 3 minutes
 
-      await this.broadcastsService.markDisconnected(broadcastId);
+      const disconnectedBroadcast = await this.broadcastsService.markDisconnected(broadcastId);
+      if (!disconnectedBroadcast?.disconnectedAt) return;
+      const disconnectedAt = disconnectedBroadcast.disconnectedAt;
+      this.emitPkHostConnection(disconnectedBroadcast);
       this.server
         .to(broadcastId)
         .emit('broadcasterDisconnected', { timeoutMs: TIMEOUT_MS });
 
-      const timer = setTimeout(async () => {
+      let timer: NodeJS.Timeout;
+      timer = setTimeout(async () => {
+        if (this.disconnectTimers.get(broadcastId) !== timer) return;
         this.disconnectTimers.delete(broadcastId);
-        await this.broadcastsService.endBroadcast(broadcastId);
+        const ended = await this.broadcastsService.endBroadcast(broadcastId, undefined, disconnectedAt);
+        if (!ended) return;
         this.server
           .to(broadcastId)
           .emit('broadcastEnded', { reason: 'broadcaster_timeout' });
@@ -254,20 +361,21 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       const { roomId } = voiceHostInfo;
       const TIMEOUT_MS = 3 * 60 * 1000; // 3 minutes
 
-      await this.voiceRoomsService.markDisconnected(roomId);
-      this.server
-        .to(`voice-${roomId}`)
-        .emit('voiceHostDisconnected', { timeoutMs: TIMEOUT_MS });
-
-      const timer = setTimeout(async () => {
-        this.voiceDisconnectTimers.delete(roomId);
-        await this.voiceRoomsService.endRoom(roomId, undefined, 'host_timeout');
-        this.server
-          .to(`voice-${roomId}`)
-          .emit('voiceRoomEnded', { roomId, reason: 'host_timeout' });
-      }, TIMEOUT_MS);
-
-      this.voiceDisconnectTimers.set(roomId, timer);
+      const disconnected = await this.voiceRoomsService.markDisconnected(roomId, client.id);
+      if (disconnected?.disconnectedAt) {
+        const disconnectedAt = disconnected.disconnectedAt;
+        void this.broadcastVoicePkState(roomId).catch(error => this.logger.warn(error.message));
+        this.server.to(`voice-${roomId}`).emit('voiceHostDisconnected', { roomId, timeoutMs: TIMEOUT_MS, disconnectedAt: disconnectedAt.toISOString(), reconnectDeadline: new Date(disconnectedAt.getTime() + TIMEOUT_MS).toISOString() });
+        const previousTimer = this.voiceDisconnectTimers.get(roomId);
+        if (previousTimer) clearTimeout(previousTimer);
+        const timer = setTimeout(async () => {
+          if (this.voiceDisconnectTimers.get(roomId) !== timer) return;
+          this.voiceDisconnectTimers.delete(roomId);
+          try { await this.voiceRoomsService.endRoom(roomId, undefined, 'host_timeout', undefined, disconnectedAt); }
+          catch (error) { this.logger.warn(`Voice room timeout failed: ${error.message}`); }
+        }, TIMEOUT_MS);
+        this.voiceDisconnectTimers.set(roomId, timer);
+      }
     }
 
     // Handle voice room guest leaving seat on disconnect
@@ -320,6 +428,8 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
         (broadcast.broadcaster as any)._id?.toString() ||
         broadcast.broadcaster.toString();
       const isBroadcaster = user.userId === broadcasterId;
+      client.data.broadcastIsHost = isBroadcaster;
+      client.data.broadcastUserId = user.userId;
 
       if (isBroadcaster) {
         this.broadcasterSockets.set(client.id, {
@@ -327,16 +437,20 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
           userId: user.userId,
         });
 
-        // If a timer is already running (broadcaster returning), cancel it
-        if (this.disconnectTimers.has(broadcastId)) {
-          clearTimeout(this.disconnectTimers.get(broadcastId));
-          this.disconnectTimers.delete(broadcastId);
-
-          // Update DB status back to live
-          await this.broadcastsService.updateStatus(broadcastId, 'live');
-
-          // Notify all viewers the broadcaster is back
+        const timer = this.disconnectTimers.get(broadcastId);
+        if (timer) clearTimeout(timer);
+        if (timer) this.disconnectTimers.delete(broadcastId);
+        if (broadcast.status === 'disconnected') {
+          const resumed = await this.broadcastsService.updateStatus(broadcastId, 'live');
+          if (resumed) {
+            this.server.to(broadcastId).emit('broadcasterReconnected');
+            this.emitPkHostConnection(resumed);
+          }
+        } else if (timer) {
+          // startBroadcast may have restored the DB state before the host's
+          // socket rejoins; the pending grace timer proves this was a reconnect.
           this.server.to(broadcastId).emit('broadcasterReconnected');
+          this.emitPkHostConnection(broadcast);
         }
       }
 
@@ -457,113 +571,62 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     }
   }
 
+  // Only signal committed changes. Each device fetches its own authenticated balances.
+  private emitPkHostConnection(broadcast: any) {
+    const pk = broadcast.pk;
+    if (pk?.status !== 'active' || !pk.battleId || !pk.opponentBroadcastId) return;
+    const broadcastId = String(broadcast._id);
+    const payload = { battleId: String(pk.battleId), broadcastId, status: broadcast.status,
+      reconnectDeadline: broadcast.disconnectedAt ? new Date(broadcast.disconnectedAt.getTime() + 180000).toISOString() : null };
+    this.server.to(broadcastId).to(String(pk.opponentBroadcastId)).emit('pkHostConnection', payload);
+  }
+
+  private notifyWallets(...userIds: string[]) {
+    for (const userId of new Set(userIds)) {
+      try {
+        this.server?.to('user-' + userId).emit('walletChanged', { userId });
+      } catch (error) {
+        this.logger.warn('Wallet notification failed: ' + error.message);
+      }
+    }
+  }
+
+  private giftError(error: unknown) {
+    if (error instanceof HttpException && error.getStatus() < 500) {
+      return { status: 'error', message: error.message };
+    }
+    return { status: 'unknown', message: 'Gift status pending. Retry the same gift to check.' };
+  }
+
   @UseGuards(WsJwtGuard)
   @SubscribeMessage('sendGift')
   async handleSendGift(
     @ConnectedSocket() client: Socket,
     @MessageBody('broadcastId') broadcastId: string,
-    @MessageBody('gift')
-    gift: {
-      id: string;
-      name: string;
-      price: number;
-      icon: string;
-      animationUrl?: string;
-    },
+    @MessageBody('gift') gift: { id: string; count?: number; price?: number },
+    @MessageBody('requestId') requestId: string,
+    @MessageBody('expectedRecipientId') expectedRecipientId?: string,
+    @MessageBody('expectedBattleId') expectedBattleId?: string | null,
+    @MessageBody('expectedLegacyPkStartedAt') expectedLegacyPkStartedAt?: string | null,
   ) {
+    let committed;
     try {
       const user = client.data.user;
-
-      // SEC 1 Fix: Verify gift against database catalog - never trust client price
-      const dbGift = await this.giftsService.findByIdOrName(gift.id || gift.name);
-      if (!dbGift || !dbGift.isActive) {
-        client.emit('error', 'Gift not found or no longer active');
-        return { status: 'error', message: 'Gift not found' };
+      const result = await this.transactionsService.transferGift({
+        source: 'broadcast', sourceId: broadcastId, senderId: user.userId, giftId: gift?.id,
+        quantity: gift?.count, expectedPrice: gift?.price, requestId, joined: client.rooms.has(broadcastId),
+        expectedRecipientId, expectedBattleId, expectedLegacyPkStartedAt,
+      });
+      committed = { status: 'sent', replayed: result.replayed, requestId,
+        operationId: result.receipt?.operationId, battleId: result.receipt?.pkBattleId ?? null };
+      if (result.replayed) {
+        this.notifyWallets(user.userId, ...(result.receipt?.recipientId ? [result.receipt.recipientId] : []));
+        return committed;
       }
-
-      const verifiedPrice = dbGift.price;
-      const verifiedGift = {
-        id: dbGift._id.toString(),
-        name: dbGift.name,
-        price: verifiedPrice,
-        icon: gift.icon || 'gift',
-        imageUrl: dbGift.imageUrl,
-        animationUrl: dbGift.animationUrl || gift.animationUrl,
-      };
-
-      // Validate broadcast and broadcaster first BEFORE deducting coins
-      const broadcast = await this.broadcastsService.findById(broadcastId);
-      if (!broadcast || !broadcast.isLive) {
-        client.emit('error', 'Cannot send gift: Broadcast is not live');
-        return { status: 'error', message: 'Broadcast not live' };
-      }
-
-      const broadcasterId =
-        (broadcast.broadcaster as any)._id?.toString() ||
-        broadcast.broadcaster?.toString();
-
-      if (!broadcasterId) {
-        client.emit('error', 'Broadcaster not found');
-        return { status: 'error', message: 'Broadcaster not found' };
-      }
-
-      if (broadcasterId === user.userId) {
-        client.emit('error', 'You cannot send gifts to yourself');
-        return { status: 'error', message: 'Cannot send gift to self' };
-      }
-
-      // Deduct coins from sender
-      const hasEnoughCoins = await this.usersService.deductCoins(
-        user.userId,
-        verifiedPrice,
-      );
-      if (!hasEnoughCoins) {
-        client.emit('error', 'Insufficient coins to send this gift');
-        return { status: 'error', message: 'Insufficient coins' };
-      }
-
-      // Add diamonds to broadcaster (diamonds are the platform earnings)
+      this.notifyWallets(user.userId, result.recipientId);
+      const { gift: verifiedGift, recipientId: broadcasterId, hostXPResult, senderXPResult, pkResult } = result;
+      const verifiedPrice = verifiedGift.totalPrice;
       try {
-        await this.usersService.addDiamonds(broadcasterId, verifiedPrice);
-      } catch (addErr) {
-        // Rollback deducted coins
-        await this.usersService.addCoins(user.userId, verifiedPrice);
-        this.logger.error(`Failed to add diamonds to broadcaster, refunded sender: ${addErr.message}`);
-        client.emit('error', 'Failed to process gift delivery. Coins have been refunded.');
-        return { status: 'error', message: 'Gift processing failed' };
-      }
-
-      // Record transactions for sender and broadcaster
-      try {
-        await Promise.all([
-          this.transactionsService.create({
-            user: user.userId,
-            amount: -verifiedPrice,
-            type: 'gift_sent',
-            referenceId: broadcastId,
-            description: `Sent gift ${verifiedGift.name} in live stream`,
-            status: 'completed',
-          }),
-          this.transactionsService.create({
-            user: broadcasterId,
-            amount: verifiedPrice,
-            type: 'gift_received',
-            referenceId: broadcastId,
-            description: `Received gift ${verifiedGift.name} in live stream`,
-            status: 'completed',
-          }),
-        ]);
-      } catch (tErr) {
-        this.logger.error(`CRITICAL: Failed to log live stream gift transactions: ${tErr.message}`);
-      }
-
-      // Grant XP to broadcaster (3 XP per coin received - Bigo Live style)
-      try {
-        const hostXPResult = await this.levelsService.processXPGain(
-          broadcasterId,
-          verifiedPrice * 3,
-          'receive_gift',
-        );
         if (hostXPResult?.leveledUp && hostXPResult.newLevel) {
           const hostSocketId = this.userSockets.get(broadcasterId);
           if (hostSocketId) {
@@ -600,11 +663,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
 
       // Grant XP to sender (1 XP per coin spent)
       try {
-        const senderXPResult = await this.levelsService.processXPGain(
-          user.userId,
-          verifiedPrice * 1,
-          'send_gift',
-        );
+
         if (senderXPResult?.leveledUp && senderXPResult.newLevel) {
           client.emit('levelUp', {
             userId: user.userId,
@@ -640,6 +699,10 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       this.server.to(broadcastId).emit('giftReceived', {
         sender: user,
         gift: verifiedGift,
+        broadcastId,
+        recipientId: broadcasterId,
+        battleId: pkResult?.battleId ?? null,
+        operationId: result.receipt.operationId,
         timestamp: new Date().toISOString(),
       });
 
@@ -661,17 +724,17 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
           this.logger.error('Failed to create gift notification:', e),
         );
 
-      // Update PK battle scores and top gifters atomically in DB if active
-      const pkResult = await this.broadcastsService.recordPkGift(
-        broadcastId,
-        user,
-        verifiedPrice,
-      );
       if (pkResult) {
-        this.server.to(pkResult.broadcastIdA).emit('pkTopGiftersUpdated', pkResult.topGifters);
-        this.server.to(pkResult.broadcastIdB).emit('pkTopGiftersUpdated', pkResult.topGifters);
+        const stateMeta = {
+          battleId: pkResult.battleId,
+          revision: pkResult.revision,
+          serverTime: new Date(),
+        };
+        this.server.to(pkResult.broadcastIdA).emit('pkTopGiftersUpdated', { ...pkResult.topGifters, ...stateMeta });
+        this.server.to(pkResult.broadcastIdB).emit('pkTopGiftersUpdated', { ...pkResult.topGifters, ...stateMeta });
 
         const scorePayload = {
+          ...stateMeta,
           scores: pkResult.scores,
           addedScore: verifiedPrice,
           side: pkResult.side,
@@ -683,19 +746,20 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
 
       // Optionally send a system message to chat
       const giftMessage = {
-        _id: `gift-${Date.now()}-${client.id}`,
+        _id: 'gift-' + result.receipt.operationId,
         sender: user,
-        text: `Sent a ${verifiedGift.name} ${verifiedGift.icon}`,
+        text: 'Sent ' + verifiedGift.name + ' × ' + verifiedGift.count,
         type: 'gift',
         gift: verifiedGift,
         createdAt: new Date().toISOString(),
       };
       this.server.to(broadcastId).emit('newMessage', giftMessage);
 
-      return { status: 'sent' };
+      return committed;
     } catch (error) {
-      this.logger.error(`Send gift failed: ${error.message}`);
-      client.emit('error', error.message);
+      this.logger.error('Send gift failed: ' + error.message);
+      if (committed) return committed;
+      return this.giftError(error);
     }
   }
 
@@ -716,13 +780,37 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
 
   private updateViewerCount(broadcastId: string) {
     const room = this.server.sockets.adapter.rooms.get(broadcastId);
-    const viewerCount = room ? room.size : 0;
+    const uniqueViewers = new Set<string>();
+    for (const socketId of room ?? []) {
+      const participant = this.server.sockets.sockets.get(socketId);
+      const userId = participant?.data?.user?.userId?.toString();
+      if (userId && !participant?.data?.broadcastIsHost) uniqueViewers.add(userId);
+    }
+    const viewerCount = uniqueViewers.size;
     this.server.to(broadcastId).emit('viewerCount', viewerCount);
+    this.broadcastsService.updateViewerCount(broadcastId, viewerCount).catch(() => {});
   }
 
   // ==========================================
   //            PK BATTLE EVENTS
   // ==========================================
+
+  private emitPkInvitationClosed(closed: any) {
+    const payload = {
+      ...closed,
+      serverTime: closed.serverTime ?? new Date(),
+    };
+    const hostIds = [closed.hostA, closed.hostB].filter(Boolean).map(String);
+    for (const hostId of new Set(hostIds)) {
+      this.server?.to(`user-${hostId}`).emit('pkInvitationClosed', payload);
+    }
+  }
+
+  private pkCommandError(error: any) {
+    const message = error?.message || 'PK command failed';
+    const statusCode = typeof error?.getStatus === 'function' ? error.getStatus() : undefined;
+    return { status: 'error', code: statusCode, message };
+  }
 
   @UseGuards(WsJwtGuard)
   @SubscribeMessage('pkInvite')
@@ -730,9 +818,11 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     @ConnectedSocket() client: Socket,
     @MessageBody('broadcastId') broadcastId: string,
     @MessageBody('opponentBroadcastId') opponentBroadcastId: string,
+    @MessageBody('requestId') requestId: string,
   ) {
     try {
       const user = client.data.user;
+      if (!requestId) throw new WsException('PK request ID is required');
       if (!Types.ObjectId.isValid(broadcastId) || !Types.ObjectId.isValid(opponentBroadcastId)) {
         throw new WsException('Invalid broadcast ID');
       }
@@ -741,6 +831,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
         broadcastId,
         opponentBroadcastId,
         user.userId,
+        requestId,
       );
 
       const invitePayload = {
@@ -749,24 +840,20 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
         fromUser: result.broadcastA.broadcaster,
         toUser: result.broadcastB.broadcaster,
         durationSeconds: 600,
-        expiresAt: result.broadcastB.pk.inviteExpiresAt,
+        expiresAt: result.battle.inviteExpiresAt,
+        battleId: result.battle._id.toString(),
+        revision: result.battle.revision,
+        serverTime: result.battle.invitedAt,
       };
 
-      // Emit to opponent's broadcast room so viewers/host see invite
-      this.server.to(opponentBroadcastId).emit('pkInviteReceived', invitePayload);
-
-      // Also directly emit to opponent broadcaster socket if connected
       const opponentBroadcasterId =
         (result.broadcastB.broadcaster as any)?._id?.toString() ||
         result.broadcastB.broadcaster?.toString();
       if (opponentBroadcasterId) {
-        const socketId = this.userSockets.get(opponentBroadcasterId);
-        if (socketId) {
-          this.server.to(socketId).emit('pkInviteReceived', invitePayload);
-        }
+        if (!result.idempotent) this.server.to(`user-${opponentBroadcasterId}`).emit('pkInviteReceived', invitePayload);
 
         // Dispatch PK Invite notification
-        this.notificationsService
+        if (!result.idempotent) this.notificationsService
           .createAndSend({
             recipientId: opponentBroadcasterId,
             senderId: user.userId,
@@ -783,11 +870,17 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
           );
       }
 
-      return { status: 'invited' };
+      return {
+        status: result.battle.status === 'invited' ? 'invited' : result.battle.status,
+        battleId: result.battle._id.toString(),
+        revision: result.battle.revision,
+        expiresAt: result.battle.inviteExpiresAt,
+        serverTime: result.battle.invitedAt,
+        requestId,
+      };
     } catch (err) {
       this.logger.error(`pkInvite error: ${err.message}`);
-      client.emit('error', err.message);
-      return { status: 'error', message: err.message };
+      return this.pkCommandError(err);
     }
   }
 
@@ -796,16 +889,22 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
   async handlePkAccept(
     @ConnectedSocket() client: Socket,
     @MessageBody('broadcastId') broadcastId: string,
+    @MessageBody('battleId') battleId?: string,
+    @MessageBody('requestId') requestId?: string,
   ) {
     try {
       const user = client.data.user;
+      if (!requestId) throw new WsException('PK request ID is required');
       if (!Types.ObjectId.isValid(broadcastId)) {
         throw new WsException('Invalid broadcast ID');
       }
+      if (battleId && !Types.ObjectId.isValid(battleId)) throw new WsException('Invalid PK battle ID');
 
       const result = await this.broadcastsService.acceptPk(
         broadcastId,
         user.userId,
+        battleId,
+        requestId,
       );
 
       const broadcastIdA = result.broadcastA._id.toString();
@@ -820,17 +919,20 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
         endsAt: result.endsAt,
         durationSeconds: result.durationSeconds,
         scores: { hostA: 0, hostB: 0 },
+        battleId: result.battle._id.toString(),
+        revision: result.battle.revision,
+        serverTime: result.startedAt,
       };
 
-      // Emit to both broadcast rooms
-      this.server.to(broadcastIdA).emit('pkStarted', pkStartedPayload);
-      this.server.to(broadcastIdB).emit('pkStarted', pkStartedPayload);
+      if (!result.idempotent) {
+        this.server.to(broadcastIdA).emit('pkStarted', pkStartedPayload);
+        this.server.to(broadcastIdB).emit('pkStarted', pkStartedPayload);
+      }
 
-      return { status: 'started' };
+      return { status: 'started', battleId: result.battle._id.toString(), revision: result.battle.revision, requestId };
     } catch (err) {
       this.logger.error(`pkAccept error: ${err.message}`);
-      client.emit('error', err.message);
-      return { status: 'error', message: err.message };
+      return this.pkCommandError(err);
     }
   }
 
@@ -839,30 +941,54 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
   async handlePkDecline(
     @ConnectedSocket() client: Socket,
     @MessageBody('broadcastId') broadcastId: string,
+    @MessageBody('battleId') battleId?: string,
+    @MessageBody('requestId') requestId?: string,
   ) {
     try {
       const user = client.data.user;
+      if (!requestId) throw new WsException('PK request ID is required');
       if (!Types.ObjectId.isValid(broadcastId)) {
         throw new WsException('Invalid broadcast ID');
       }
+      if (battleId && !Types.ObjectId.isValid(battleId)) throw new WsException('Invalid PK battle ID');
 
       const res = await this.broadcastsService.declinePk(
         broadcastId,
         user.userId,
+        battleId,
+        requestId,
       );
-      if (res?.opponentBroadcastId) {
-        this.server.to(res.opponentBroadcastId).emit('pkDeclined', { broadcastId });
-      }
-      if (res?.opponentBroadcasterId) {
-        const socketId = this.userSockets.get(res.opponentBroadcasterId);
-        if (socketId) {
-          this.server.to(socketId).emit('pkDeclined', { broadcastId });
-        }
-      }
-      return { status: 'declined' };
+      if (res && !res.idempotent) this.emitPkInvitationClosed({
+        status: 'declined', broadcastA: res.opponentBroadcastId, broadcastB: broadcastId,
+        hostA: res.inviterBroadcasterId, hostB: res.invitedBroadcasterId,
+        battleId: res.battleId, revision: res.revision, serverTime: res.serverTime,
+      });
+      return { status: res?.status ?? 'declined', battleId: res?.battleId, revision: res?.revision, requestId };
     } catch (err) {
       this.logger.error(`pkDecline error: ${err.message}`);
-      return { status: 'error', message: err.message };
+      return this.pkCommandError(err);
+    }
+  }
+
+  @UseGuards(WsJwtGuard)
+  @SubscribeMessage('pkCancelInvite')
+  async handlePkCancelInvite(
+    @ConnectedSocket() client: Socket,
+    @MessageBody('broadcastId') broadcastId: string,
+    @MessageBody('battleId') battleId?: string,
+    @MessageBody('requestId') requestId?: string,
+  ) {
+    try {
+      const user = client.data.user;
+      if (!requestId) throw new WsException('PK request ID is required');
+      if (!Types.ObjectId.isValid(broadcastId)) throw new WsException('Invalid broadcast ID');
+      if (battleId && !Types.ObjectId.isValid(battleId)) throw new WsException('Invalid PK battle ID');
+      const result = await this.broadcastsService.cancelPkInvite(broadcastId, user.userId, battleId, requestId);
+      if (!result.idempotent) this.emitPkInvitationClosed(result);
+      return { status: result.status, battleId: result.battleId, revision: result.revision, requestId };
+    } catch (err) {
+      this.logger.error(`pkCancelInvite error: ${err.message}`);
+      return this.pkCommandError(err);
     }
   }
 
@@ -871,29 +997,36 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
   async handlePkEndEarly(
     @ConnectedSocket() client: Socket,
     @MessageBody('broadcastId') broadcastId: string,
+    @MessageBody('battleId') battleId?: string,
+    @MessageBody('requestId') requestId?: string,
   ) {
     try {
       const user = client.data.user;
+      if (!requestId) throw new WsException('PK request ID is required');
       if (!Types.ObjectId.isValid(broadcastId)) {
         throw new WsException('Invalid broadcast ID');
       }
 
       const broadcast = await this.broadcastsService.findById(broadcastId);
-      if (!broadcast || broadcast.pk?.status !== 'active') {
+      if (!broadcast || !['active', 'ended'].includes(broadcast.pk?.status || '')) {
+        return { status: 'no_active_pk' };
+      }
+      const currentBattleId = broadcast.pk.battleId?.toString();
+      if ((currentBattleId && battleId !== currentBattleId) || (battleId && !Types.ObjectId.isValid(battleId))) {
         return { status: 'no_active_pk' };
       }
 
       const broadcasterId =
         (broadcast.broadcaster as any)?._id?.toString() ||
         broadcast.broadcaster?.toString();
-      const opponentBroadcasterId = broadcast.pk.opponentUserId?.toString();
+      const opponentBroadcasterId = (broadcast.pk.opponentUserId?._id ?? broadcast.pk.opponentUserId)?.toString();
 
       // Auth check: Verify requester is one of the participating broadcasters
       if (user.userId !== broadcasterId && user.userId !== opponentBroadcasterId) {
         throw new WsException('Only participating broadcasters can end the PK battle');
       }
 
-      const opponentBroadcastId = broadcast.pk.opponentBroadcastId?.toString();
+      const opponentBroadcastId = (broadcast.pk.opponentBroadcastId?._id ?? broadcast.pk.opponentBroadcastId)?.toString();
       if (!opponentBroadcastId || !Types.ObjectId.isValid(opponentBroadcastId)) {
         return { status: 'invalid_opponent' };
       }
@@ -903,16 +1036,20 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       const broadcastIdB =
         broadcast.pk.pkRole === 'hostA' ? opponentBroadcastId : broadcastId;
 
-      await this.broadcastsService.endPk(
+      const settled = await this.broadcastsService.endPk(
         broadcastIdA,
         broadcastIdB,
         'early_end',
+        broadcast.pk.startedAt,
+        battleId,
+        user.userId,
+        requestId,
       );
 
-      return { status: 'ended' };
+      return { status: settled ? 'ended' : 'no_active_pk', battleId: settled?.battleId, revision: settled?.revision, requestId };
     } catch (err) {
       this.logger.error(`pkEndEarly error: ${err.message}`);
-      return { status: 'error', message: err.message };
+      return this.pkCommandError(err);
     }
   }
 
@@ -978,10 +1115,15 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       text?: string;
       mediaUrl?: string;
       giftData?: any;
+      requestId?: string;
     },
   ) {
+    let committed;
     try {
       const user = client.data.user;
+      if (!['text', 'image', 'video', 'audio', 'gift'].includes(payload.type)) {
+        return { status: 'error', message: 'Invalid message type' };
+      }
 
       if (!payload.conversationId || !Types.ObjectId.isValid(payload.conversationId)) {
         client.emit('error', 'Invalid conversation ID');
@@ -1005,102 +1147,55 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
         return { status: 'error', message: 'Not a participant' };
       }
 
+      if (payload.requestId != null && (typeof payload.requestId !== 'string' || payload.requestId.length > 128 || !/^[A-Za-z0-9_-]+$/.test(payload.requestId))) {
+        return { status: 'error', message: 'Invalid message request ID' };
+      }
+      if (payload.requestId && payload.type !== 'gift') {
+        const existing = await this.conversationsService.findMessageByRequestId(
+          payload.conversationId,
+          user.userId,
+          payload.requestId,
+        );
+        if (existing) return { status: 'sent', message: existing };
+      }
+
       const recipientId = conversation.participants
         .find((p) => p.toString() !== user.userId)
         ?.toString();
 
-      let verifiedGiftCost = 0;
-      let verifiedGiftName = 'Gift';
-
-      // Handle gift deduction with database catalog validation
-      if (payload.type === 'gift' && payload.giftData) {
-        if (!recipientId) {
-          client.emit('error', 'Cannot send gift: Recipient not found');
-          return { status: 'error', message: 'Recipient not found' };
-        }
-
-        const giftIdentifier =
-          payload.giftData.id || payload.giftData._id || payload.giftData.name;
-        const dbGift = await this.giftsService.findByIdOrName(giftIdentifier);
-        if (!dbGift || !dbGift.isActive) {
-          client.emit('error', 'Gift not found or no longer active');
-          return { status: 'error', message: 'Gift not found' };
-        }
-
-        const giftCount = Math.max(Number(payload.giftData.count) || 1, 1);
-        verifiedGiftCost = dbGift.price * giftCount;
-        verifiedGiftName = dbGift.name;
-
-        payload.giftData = {
-          ...payload.giftData,
-          id: dbGift._id.toString(),
-          name: dbGift.name,
-          price: dbGift.price,
-          count: giftCount,
-          totalPrice: verifiedGiftCost,
-          imageUrl: dbGift.imageUrl,
-          animationUrl: dbGift.animationUrl,
-        };
-
-        const hasEnoughCoins = await this.usersService.deductCoins(
-          user.userId,
-          verifiedGiftCost,
-        );
-        if (!hasEnoughCoins) {
-          client.emit('error', 'Insufficient coins to send this gift');
-          return { status: 'error', message: 'Insufficient coins' };
-        }
+      if (payload.type !== 'gift' && recipientId && await this.usersService.hasBlockRelationship(user.userId, recipientId)) {
+        return { status: 'error', message: 'This conversation is blocked' };
       }
 
-      // Save message with rollback protection
       let savedMessage;
-      try {
-        savedMessage = await this.conversationsService.saveMessage({
-          conversationId: payload.conversationId,
-          senderId: user.userId,
-          type: payload.type,
-          text: payload.text,
-          mediaUrl: payload.mediaUrl,
-          giftData: payload.giftData,
+      if (payload.type === 'gift') {
+        const result = await this.transactionsService.transferGift({
+          source: 'dm', sourceId: payload.conversationId, senderId: user.userId,
+          giftId: payload.giftData?.id || payload.giftData?._id, quantity: payload.giftData?.count,
+          expectedPrice: payload.giftData?.price, requestId: payload.requestId,
+          saveMessage: (giftData, session) => this.conversationsService.saveMessage({
+            conversationId: payload.conversationId, senderId: user.userId,
+            type: 'gift', giftData, requestId: payload.requestId,
+          }, session),
         });
-      } catch (saveErr) {
-        if (payload.type === 'gift' && verifiedGiftCost > 0) {
-          await this.usersService.addCoins(user.userId, verifiedGiftCost);
-        }
-        throw saveErr;
-      }
-
-      // Add diamonds & record transactions if gift
-      if (payload.type === 'gift' && recipientId && verifiedGiftCost > 0) {
+        savedMessage = result.message;
+        committed = { status: 'sent', message: savedMessage, receipt: result.receipt, replayed: result.replayed };
+        if (result.replayed) return committed;
+        this.notifyWallets(user.userId, result.recipientId);
+        payload.giftData = result.gift;
+        if (result.senderXPResult.leveledUp) client.emit('levelUp', { userId: user.userId, ...result.senderXPResult });
+      } else {
         try {
-          await this.usersService.addDiamonds(recipientId, verifiedGiftCost);
-          await this.usersService.addXP(user.userId, verifiedGiftCost);
-        } catch (rewardErr) {
-          this.logger.warn(`Failed to credit recipient diamonds/XP: ${rewardErr.message}`);
-        }
-
-        // Record transactions for DM gifts
-        try {
-          await Promise.all([
-            this.transactionsService.create({
-              user: user.userId,
-              amount: -verifiedGiftCost,
-              type: 'gift_sent',
-              referenceId: payload.conversationId,
-              description: `Sent gift ${verifiedGiftName} in chat`,
-              status: 'completed',
-            }),
-            this.transactionsService.create({
-              user: recipientId,
-              amount: verifiedGiftCost,
-              type: 'gift_received',
-              referenceId: payload.conversationId,
-              description: `Received gift ${verifiedGiftName} in chat`,
-              status: 'completed',
-            }),
-          ]);
-        } catch (tErr) {
-          this.logger.error(`Failed to log DM gift transactions: ${tErr.message}`);
+          savedMessage = await this.conversationsService.saveMessage({
+            conversationId: payload.conversationId, senderId: user.userId, type: payload.type,
+            text: payload.text, mediaUrl: payload.mediaUrl, requestId: payload.requestId,
+          });
+        } catch (error) {
+          if (error.code === 11000 && payload.requestId) {
+            const prior = await this.conversationsService.findMessageByRequestId(payload.conversationId, user.userId, payload.requestId);
+            if (prior && prior.type === payload.type) return { status: 'sent', message: prior };
+          }
+          throw error;
         }
       }
 
@@ -1141,10 +1236,13 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
         }
       }
 
-      return { status: 'sent', message: savedMessage };
+      return committed ?? { status: 'sent', message: savedMessage };
     } catch (error) {
       this.logger.error(`Send DM failed: ${error.message}`);
+      if (committed) return committed;
+      if (payload?.type === 'gift') return this.giftError(error);
       client.emit('error', error.message);
+      return { status: 'error', message: error.message };
     }
   }
 
@@ -1157,13 +1255,22 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     @MessageBody('roomId') roomId: string,
   ) {
     try {
-      const room = await this.voiceRoomsService.findById(roomId);
+      const entry = randomUUID();
+      client.data.voiceEntry = entry;
+      client.data.requestedVoiceRoom = roomId;
+      const room = await this.voiceRoomsService.assertCanEnter(roomId, client.data.user.userId);
+      if (!client.connected || client.data.voiceEntry !== entry) return { status: 'cancelled' };
       if (!room || !room.isLive) {
         throw new WsException('Voice room not found or ended');
       }
 
       const roomChannel = `voice-${roomId}`;
-      client.join(roomChannel);
+      const alreadyJoined = client.rooms.has(roomChannel);
+      await client.join(roomChannel);
+      if (client.data.voiceEntry !== entry) {
+        if (client.data.requestedVoiceRoom !== roomId) await client.leave(roomChannel);
+        return { status: 'cancelled' };
+      }
       client.data.currentVoiceRoom = roomId;
 
       const user = client.data.user;
@@ -1177,15 +1284,16 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
           userId: user.userId,
         });
 
-        // Cancel disconnect timer if reconnecting
-        if (this.voiceDisconnectTimers.has(roomId)) {
-          clearTimeout(this.voiceDisconnectTimers.get(roomId));
-          this.voiceDisconnectTimers.delete(roomId);
-          await this.voiceRoomsService.updateStatus(roomId, 'live');
-          this.server
-            .to(roomChannel)
-            .emit('voiceHostReconnected', { roomId });
-        }
+        const resumed = await this.voiceRoomsService.bindHostConnection(roomId, user.userId, client.id);
+        if (client.data.voiceEntry !== entry) return { status: 'cancelled' };
+        if (!resumed) throw new WsException('Voice room has ended');
+        const timer = this.voiceDisconnectTimers.get(roomId);
+        if (timer) clearTimeout(timer);
+        this.voiceDisconnectTimers.delete(roomId);
+        if (room.status === 'disconnected' || timer) this.server.to(roomChannel).emit('voiceHostReconnected', { roomId });
+        void this.broadcastVoicePkState(roomId).catch(error => this.logger.warn(error.message));
+        room.status = resumed.status;
+        room.disconnectedAt = resumed.disconnectedAt;
       }
 
       // Update viewer count
@@ -1206,10 +1314,13 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
         topGifters,
       });
 
+      if (alreadyJoined) return { status: 'joined', roomId };
       // Entry effect & System message
       const fullUser = await this.usersService.findById(user.userId);
+      if (client.data.voiceEntry !== entry) return { status: 'cancelled' };
       if (fullUser?.activeEntryEffect) {
         client.to(roomChannel).emit('userEntryEffect', {
+          roomId,
           user: {
             _id: user.userId,
             displayName: user.displayName,
@@ -1239,6 +1350,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     } catch (error) {
       this.logger.error(`Join voice room failed: ${error.message}`);
       client.emit('error', error.message);
+      return { status: 'error', message: error.message };
     }
   }
 
@@ -1249,6 +1361,10 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     @MessageBody('roomId') roomId: string,
   ) {
     const roomChannel = `voice-${roomId}`;
+    if (client.data.requestedVoiceRoom === roomId) {
+      client.data.voiceEntry = undefined;
+      client.data.requestedVoiceRoom = undefined;
+    }
     client.leave(roomChannel);
     if (client.data.currentVoiceRoom === roomId) {
       client.data.currentVoiceRoom = null;
@@ -1286,18 +1402,11 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
         data.seatIndex ?? -1,
       );
 
-      // Find host and notify them directly
       const room = await this.voiceRoomsService.findById(data.roomId);
-      const hostId =
-        (room.host as any)?._id?.toString() || room.host?.toString();
-      const hostSocketId = this.userSockets.get(hostId);
-      if (hostSocketId) {
-        this.server.to(hostSocketId).emit('seatRequestReceived', {
-          request,
-          user,
-        });
-      }
-
+      const hostId = (room.host as any)?._id?.toString() || room.host?.toString();
+      const managers = [hostId, ...(room.moderators || []).map((person: any) => person?._id?.toString() || person.toString())];
+      for (const id of new Set(managers)) this.server.to(`user-${id}`).emit('seatRequestReceived', { roomId: data.roomId, request, user });
+      this.server.to(`voice-${data.roomId}`).emit('voiceRoomSeatRequestsUpdated', { roomId: data.roomId });
       return { status: 'requested', request };
     } catch (error) {
       this.logger.error(`Request seat failed: ${error.message}`);
@@ -1345,33 +1454,8 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     },
   ) {
     try {
-      const hostUser = client.data.user;
-      const room = await this.voiceRoomsService.findById(data.roomId);
-      const hostId =
-        (room.host as any)?._id?.toString() || room.host?.toString();
-      if (hostId !== hostUser.userId) {
-        throw new WsException('Only host can accept seat requests');
-      }
-
-      const targetUser = await this.usersService.findById(data.targetUserId);
-      if (!targetUser) throw new WsException('Target user not found');
-
-      const updatedSeats = await this.voiceRoomsService.takeSeat(
-        data.roomId,
-        data.seatIndex,
-        {
-          userId: targetUser._id.toString(),
-          displayName: targetUser.displayName || targetUser.username,
-          username: targetUser.username,
-          avatarUrl: targetUser.avatarUrl || undefined,
-        },
-      );
-
-      await this.voiceRoomsService.respondToSeatRequest(
-        data.requestId,
-        'accepted',
-      );
-
+      const updatedSeats = await this.voiceRoomsService.manageSeatRequest(data.roomId, client.data.user.userId, data.requestId, data.targetUserId, 'accepted', data.seatIndex);
+      this.server.to(`voice-${data.roomId}`).emit('voiceRoomSeatRequestsUpdated', { roomId: data.roomId });
       // Notify target user
       const targetSocketId = this.userSockets.get(data.targetUserId);
       if (targetSocketId) {
@@ -1384,7 +1468,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       return { status: 'accepted', seats: updatedSeats };
     } catch (error) {
       this.logger.error(`Accept seat request failed: ${error.message}`);
-      client.emit('error', error.message);
+      return { status: 'error', message: error.message };
     }
   }
 
@@ -1396,19 +1480,8 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     data: { roomId: string; requestId: string; targetUserId: string },
   ) {
     try {
-      const hostUser = client.data.user;
-      const room = await this.voiceRoomsService.findById(data.roomId);
-      const hostId =
-        (room.host as any)?._id?.toString() || room.host?.toString();
-      if (hostId !== hostUser.userId) {
-        throw new WsException('Only host can reject seat requests');
-      }
-
-      await this.voiceRoomsService.respondToSeatRequest(
-        data.requestId,
-        'rejected',
-      );
-
+      await this.voiceRoomsService.manageSeatRequest(data.roomId, client.data.user.userId, data.requestId, data.targetUserId, 'rejected');
+      this.server.to(`voice-${data.roomId}`).emit('voiceRoomSeatRequestsUpdated', { roomId: data.roomId });
       const targetSocketId = this.userSockets.get(data.targetUserId);
       if (targetSocketId) {
         this.server.to(targetSocketId).emit('seatRequestRejected', {
@@ -1418,7 +1491,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
 
       return { status: 'rejected' };
     } catch (error) {
-      client.emit('error', error.message);
+      return { status: 'error', message: error.message };
     }
   }
 
@@ -1431,26 +1504,45 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
   ) {
     try {
       const hostUser = client.data.user;
-      const room = await this.voiceRoomsService.findById(data.roomId);
-      const hostId =
-        (room.host as any)?._id?.toString() || room.host?.toString();
-      if (hostId !== hostUser.userId) {
-        throw new WsException('Only host can invite to seats');
-      }
-
+      const invitation = await this.voiceRoomsService.createInvitation({
+        roomId: data.roomId,
+        inviterId: hostUser.userId,
+        recipientId: data.targetUserId,
+        type: 'seat',
+        seatIndex: data.seatIndex,
+      });
       const targetSocketId = this.userSockets.get(data.targetUserId);
       if (targetSocketId) {
         this.server.to(targetSocketId).emit('seatInviteReceived', {
-          roomId: data.roomId,
-          seatIndex: data.seatIndex,
-          roomTitle: room.title,
-          host: hostUser,
+          invitation,
         });
       }
 
-      return { status: 'invited' };
+      return { status: 'invited', invitation };
     } catch (error) {
-      client.emit('error', error.message);
+      return { status: 'error', message: error.message };
+    }
+  }
+
+  @UseGuards(WsJwtGuard)
+  @SubscribeMessage('inviteToRoom')
+  async handleInviteToRoom(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() data: { roomId: string; targetUserId: string },
+  ) {
+    try {
+      const inviter = client.data.user;
+      const invitation = await this.voiceRoomsService.createInvitation({
+        roomId: data.roomId,
+        inviterId: inviter.userId,
+        recipientId: data.targetUserId,
+        type: 'room',
+      });
+      const targetSocketId = this.userSockets.get(data.targetUserId);
+      if (targetSocketId) this.server.to(targetSocketId).emit('roomInviteReceived', { invitation });
+      return { status: 'invited', invitation };
+    } catch (error) {
+      return { status: 'error', message: error.message };
     }
   }
 
@@ -1458,18 +1550,14 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
   @SubscribeMessage('acceptSeatInvite')
   async handleAcceptSeatInvite(
     @ConnectedSocket() client: Socket,
-    @MessageBody() data: { roomId: string; seatIndex: number },
+    @MessageBody() data: { invitationId: string },
   ) {
     try {
       const user = client.data.user;
-      const updatedSeats = await this.voiceRoomsService.takeSeat(
-        data.roomId,
-        data.seatIndex,
-        user,
-      );
-      return { status: 'accepted', seats: updatedSeats };
+      const invitation = await this.voiceRoomsService.acceptInvitation(data.invitationId, user.userId);
+      return { status: 'accepted', invitation };
     } catch (error) {
-      client.emit('error', error.message);
+      return { status: 'error', message: error.message };
     }
   }
 
@@ -1477,24 +1565,24 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
   @SubscribeMessage('rejectSeatInvite')
   async handleRejectSeatInvite(
     @ConnectedSocket() client: Socket,
-    @MessageBody() data: { roomId: string; seatIndex: number },
+    @MessageBody() data: { invitationId: string },
   ) {
     try {
       const user = client.data.user;
-      const room = await this.voiceRoomsService.findById(data.roomId);
-      const hostId =
-        (room.host as any)?._id?.toString() || room.host?.toString();
-      const hostSocketId = this.userSockets.get(hostId);
+      const invitation = await this.voiceRoomsService.rejectInvitation(data.invitationId, user.userId);
+      const inviterId = (invitation.inviter as any)?._id?.toString() || invitation.inviter?.toString();
+      const hostSocketId = this.userSockets.get(inviterId);
       if (hostSocketId) {
         this.server.to(hostSocketId).emit('seatInviteRejected', {
-          roomId: data.roomId,
-          seatIndex: data.seatIndex,
+          invitationId: data.invitationId,
+          roomId: invitation.roomId?.toString(),
+          seatIndex: invitation.seatIndex,
           user,
         });
       }
       return { status: 'rejected' };
     } catch (error) {
-      client.emit('error', error.message);
+      return { status: 'error', message: error.message };
     }
   }
 
@@ -1505,6 +1593,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     @MessageBody('roomId') roomId: string,
   ) {
     try {
+      await this.voiceRoomsService.assertCanEnter(roomId, client.data.user.userId);
       const roomChannel = `voice-${roomId}`;
       const socketIds = this.server.sockets.adapter.rooms.get(roomChannel);
       const viewers: any[] = [];
@@ -1546,28 +1635,43 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
   async handleMuteSeat(
     @ConnectedSocket() client: Socket,
     @MessageBody()
-    data: { roomId: string; seatIndex: number; isMuted: boolean },
+    data: { roomId: string; seatIndex: number; isMuted: boolean; expectedUserId: string },
   ) {
     try {
       const hostUser = client.data.user;
-      const room = await this.voiceRoomsService.findById(data.roomId);
+      if (!Types.ObjectId.isValid(data.roomId)) throw new WsException('Invalid room ID');
+      const room = await this.voiceRoomsService.assertCanEnter(data.roomId, hostUser.userId);
       const hostId =
         (room.host as any)?._id?.toString() || room.host?.toString();
-      if (hostId !== hostUser.userId) {
-        throw new WsException('Only host can mute seats');
+      if (!Number.isInteger(data.seatIndex) || data.seatIndex < 0 || data.seatIndex >= room.seats.length) throw new WsException('Invalid seat index');
+      const targetSeat = room.seats.find((s) => s.index === data.seatIndex);
+      if (!targetSeat?.userId || !data.expectedUserId || targetSeat.userId.toString() !== data.expectedUserId) {
+        throw new WsException('Seat occupant changed. Refresh and try again.');
       }
+      const isHost = hostId === hostUser.userId;
+      const isModerator = this.isVoiceRoomModerator(room, hostUser.userId);
+      const isSelfMute = targetSeat?.userId?.toString() === hostUser.userId;
+      if (!isHost && !isModerator && !isSelfMute) throw new WsException('Moderator permission required');
+      if (!isHost && data.seatIndex === 0 && !isSelfMute) throw new WsException('Moderators cannot control the host microphone');
+      if (!isHost && targetSeat?.userId && this.isVoiceRoomModerator(room, targetSeat.userId.toString()) && !isSelfMute) {
+        throw new WsException('Moderators cannot mute another moderator');
+      }
+      if (isSelfMute && !data.isMuted && targetSeat?.moderatorMuted) throw new WsException('A moderator must release this microphone first');
+      if (typeof data.isMuted !== 'boolean') throw new WsException('Invalid mute state');
 
       const updatedSeats = await this.voiceRoomsService.muteSeat(
         data.roomId,
         data.seatIndex,
         data.isMuted,
+        data.expectedUserId,
       );
 
-      const seat = room.seats.find((s) => s.index === data.seatIndex);
+      const seat = targetSeat;
       if (seat?.userId) {
         const targetSocketId = this.userSockets.get(seat.userId.toString());
         if (targetSocketId) {
           this.server.to(targetSocketId).emit('seatMuteChanged', {
+            roomId: data.roomId,
             seatIndex: data.seatIndex,
             isMuted: data.isMuted,
           });
@@ -1576,7 +1680,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
 
       return { status: 'success', seats: updatedSeats };
     } catch (error) {
-      client.emit('error', error.message);
+      return { status: 'error', message: error.message };
     }
   }
 
@@ -1589,12 +1693,13 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
   ) {
     try {
       const hostUser = client.data.user;
+      if (!Types.ObjectId.isValid(data.roomId)) throw new WsException('Invalid room ID');
       const room = await this.voiceRoomsService.findById(data.roomId);
       const hostId =
         (room.host as any)?._id?.toString() || room.host?.toString();
-      if (hostId !== hostUser.userId) {
-        throw new WsException('Only host can lock seats');
-      }
+      const isHost = hostId === hostUser.userId;
+      if (!isHost && !this.isVoiceRoomModerator(room, hostUser.userId)) throw new WsException('Moderator permission required');
+      if (!Number.isInteger(data.seatIndex) || data.seatIndex <= 0 || data.seatIndex >= room.seats.length) throw new WsException('Invalid guest seat');
 
       const updatedSeats = await this.voiceRoomsService.lockSeat(
         data.roomId,
@@ -1607,7 +1712,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       });
       return { status: 'success', seats: updatedSeats };
     } catch (error) {
-      client.emit('error', error.message);
+      return { status: 'error', message: error.message };
     }
   }
 
@@ -1615,20 +1720,29 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
   @SubscribeMessage('kickSeat')
   async handleKickSeat(
     @ConnectedSocket() client: Socket,
-    @MessageBody() data: { roomId: string; seatIndex: number },
+    @MessageBody() data: { roomId: string; seatIndex: number; expectedUserId: string },
   ) {
     try {
       const hostUser = client.data.user;
+      if (!Types.ObjectId.isValid(data.roomId)) throw new WsException('Invalid room ID');
       const room = await this.voiceRoomsService.findById(data.roomId);
       const hostId =
         (room.host as any)?._id?.toString() || room.host?.toString();
-      if (hostId !== hostUser.userId) {
-        throw new WsException('Only host can kick from seats');
+      const isHost = hostId === hostUser.userId;
+      if (!isHost && !this.isVoiceRoomModerator(room, hostUser.userId)) throw new WsException('Moderator permission required');
+      if (!Number.isInteger(data.seatIndex) || data.seatIndex <= 0 || data.seatIndex >= room.seats.length) throw new WsException('Invalid guest seat');
+      const targetSeat = room.seats.find(seat => seat.index === data.seatIndex);
+      if (!targetSeat?.userId || !data.expectedUserId || targetSeat.userId.toString() !== data.expectedUserId) {
+        throw new WsException('Seat occupant changed. Refresh and try again.');
+      }
+      if (!isHost && targetSeat?.userId && this.isVoiceRoomModerator(room, targetSeat.userId.toString())) {
+        throw new WsException('Moderators cannot remove another moderator');
       }
 
       const { seats, kickedUserId } = await this.voiceRoomsService.kickSeat(
         data.roomId,
         data.seatIndex,
+        data.expectedUserId,
       );
 
       if (kickedUserId) {
@@ -1637,13 +1751,14 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
           this.server.to(targetSocketId).emit('seatKicked', {
             roomId: data.roomId,
             seatIndex: data.seatIndex,
+            targetUserId: kickedUserId,
           });
         }
       }
 
       return { status: 'kicked', seats };
     } catch (error) {
-      client.emit('error', error.message);
+      return { status: 'error', message: error.message };
     }
   }
 
@@ -1662,89 +1777,40 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
         animationUrl?: string;
       };
       targetSeatIndex: number;
+      expectedRecipientId?: string;
+      requestId?: string;
+      quantity?: number;
     },
   ) {
+    let committed;
     try {
       const user = client.data.user;
-
-      // 1. Validate room
-      const room = await this.voiceRoomsService.findById(data.roomId);
-      if (!room || !room.isLive) {
-        client.emit('error', 'Voice room is not active');
-        return { status: 'error', message: 'Voice room not active' };
-      }
-
-      // 2. Validate gift from database catalog - never trust client price
-      const giftIdOrName = data.gift?.id || data.gift?.name;
-      const dbGift = await this.giftsService.findByIdOrName(giftIdOrName);
-      if (!dbGift || !dbGift.isActive) {
-        client.emit('error', 'Gift not found or no longer active');
-        return { status: 'error', message: 'Gift not found' };
-      }
-
-      const verifiedPrice = dbGift.price;
-      const verifiedGift = {
-        id: dbGift._id.toString(),
-        name: dbGift.name,
-        price: verifiedPrice,
-        icon: data.gift?.icon || 'gift',
-        imageUrl: dbGift.imageUrl,
-        animationUrl: dbGift.animationUrl || data.gift?.animationUrl,
-      };
-
-      // 3. Identify recipient
-      let recipientId: string;
-      let recipientName = 'Host';
-      let recipientAvatar: string | null = null;
-
-      const targetSeat = room.seats.find(
-        (s) => s.index === data.targetSeatIndex,
-      );
-      if (targetSeat && targetSeat.userId) {
-        recipientId = targetSeat.userId.toString();
-        recipientName = targetSeat.displayName || targetSeat.username || 'User';
-        recipientAvatar = targetSeat.avatarUrl;
-      } else {
-        recipientId =
-          (room.host as any)?._id?.toString() || room.host?.toString();
-        const hostUser = await this.usersService.findById(recipientId);
-        recipientName = hostUser?.displayName || hostUser?.username || 'Host';
-        recipientAvatar = hostUser?.avatarUrl || null;
-      }
-
-      // Prevent users from sending gifts to themselves
-      if (recipientId === user.userId) {
-        client.emit('error', 'You cannot send gifts to yourself');
-        return { status: 'error', message: 'You cannot send gifts to yourself' };
-      }
-
-      // 4. Deduct coins from sender
-      const hasEnoughCoins = await this.usersService.deductCoins(
-        user.userId,
-        verifiedPrice,
-      );
-      if (!hasEnoughCoins) {
-        client.emit('error', 'Insufficient coins to send this gift');
-        return { status: 'error', message: 'Insufficient coins' };
-      }
-
-      // 5. Add diamonds to recipient (gift earnings) with rollback on failure
-      try {
-        await this.usersService.addDiamonds(recipientId, verifiedPrice);
-      } catch (diamondErr) {
-        await this.usersService.addCoins(user.userId, verifiedPrice);
-        this.logger.error(`Failed to credit diamonds in voice room, refunded sender: ${diamondErr.message}`);
-        client.emit('error', 'Failed to process voice room gift. Coins refunded.');
-        return { status: 'error', message: 'Gift processing failed' };
+      const result = await this.transactionsService.transferGift({
+        source: 'voice', sourceId: data.roomId, senderId: user.userId, giftId: data.gift?.id,
+        quantity: data.quantity, expectedPrice: data.gift?.price, requestId: data.requestId,
+        recipientId: data.expectedRecipientId, seatIndex: data.targetSeatIndex,
+        joined: client.rooms.has('voice-' + data.roomId),
+        joinedVoiceId: client.rooms.has('voice-' + client.data.currentVoiceRoom) ? client.data.currentVoiceRoom : undefined,
+      });
+      committed = { status: 'sent', receipt: result.receipt, replayed: result.replayed };
+      if (result.replayed) return committed;
+      this.notifyWallets(user.userId, result.recipientId);
+      const { recipientId, recipientName, recipientAvatar, gift: verifiedGift, senderXPResult, hostXPResult } = result;
+      const verifiedPrice = verifiedGift.totalPrice;
+      if (result.receipt.pkId) {
+        const activePk = await this.voiceRoomsService.getVoiceRoomPk(data.roomId, true)
+          .catch(error => { this.logger.warn(error.message); return null; });
+        if (activePk?.status === 'active') {
+          const pkPayload = this.toVoiceRoomPkPayload(activePk);
+          for (const roomId of [pkPayload.roomA?._id, pkPayload.roomB?._id]) {
+            if (roomId) this.server.to(`voice-${roomId}`).emit('voiceRoomPkUpdated', pkPayload);
+          }
+        }
       }
 
       // 6. Grant XP to recipient (3 XP per coin) & sender (1 XP per coin)
       try {
-        const hostXPResult = await this.levelsService.processXPGain(
-          recipientId,
-          verifiedPrice * 3,
-          'receive_gift',
-        );
+
         if (hostXPResult?.leveledUp && hostXPResult.newLevel) {
           const recipientSocketId = this.userSockets.get(recipientId);
           if (recipientSocketId) {
@@ -1768,11 +1834,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       }
 
       try {
-        const senderXPResult = await this.levelsService.processXPGain(
-          user.userId,
-          verifiedPrice * 1,
-          'send_gift',
-        );
+
         if (senderXPResult?.leveledUp && senderXPResult.newLevel) {
           client.emit('levelUp', {
             userId: user.userId,
@@ -1791,33 +1853,6 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       } catch (xpErr) {
         this.logger.warn(`Voice room sender XP error: ${xpErr.message}`);
       }
-
-      // 7. Create Transactions
-      try {
-        await Promise.all([
-          this.transactionsService.create({
-            user: user.userId,
-            amount: -verifiedPrice,
-            type: 'gift_sent',
-            referenceId: data.roomId,
-            description: `Sent gift ${verifiedGift.name} in voice room`,
-            status: 'completed',
-          }),
-          this.transactionsService.create({
-            user: recipientId,
-            amount: verifiedPrice,
-            type: 'gift_received',
-            referenceId: data.roomId,
-            description: `Received gift ${verifiedGift.name} in voice room`,
-            status: 'completed',
-          }),
-        ]);
-      } catch (tErr) {
-        this.logger.error(`Failed to log voice room gift transactions: ${tErr.message}`);
-      }
-
-      // 8. Update room total gifts received
-      await this.voiceRoomsService.addGiftsTotal(data.roomId, verifiedPrice);
 
       // 7. Update session in-memory leaderboard
       let roomLb = this.voiceRoomLeaderboards.get(data.roomId);
@@ -1846,25 +1881,27 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
         },
         gift: verifiedGift,
         seatIndex: data.targetSeatIndex,
+        operationId: result.receipt.operationId,
         topGifters,
         timestamp: new Date().toISOString(),
       });
 
       // 9. Send gift chat message
       this.server.to(`voice-${data.roomId}`).emit('voiceRoomMessage', {
-        _id: `gift-${Date.now()}-${client.id}`,
+        _id: 'gift-' + result.receipt.operationId,
+        roomId: data.roomId,
         sender: user,
-        text: `Sent ${verifiedGift.name} ${verifiedGift.icon} to ${recipientName}`,
+        text: 'Sent ' + verifiedGift.name + ' × ' + verifiedGift.count + ' to ' + recipientName,
         type: 'gift',
         gift: verifiedGift,
         recipientName,
         createdAt: new Date().toISOString(),
       });
 
-      return { status: 'sent' };
+      return committed;
     } catch (error) {
-      this.logger.error(`Send voice room gift failed: ${error.message}`);
-      client.emit('error', error.message);
+      this.logger.error('Send voice room gift failed: ' + error.message);
+      return committed ?? this.giftError(error);
     }
   }
 
@@ -1875,6 +1912,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     @MessageBody() data: { roomId: string; text: string },
   ) {
     try {
+      await this.voiceRoomsService.assertCanEnter(data.roomId, client.data.user.userId);
       const now = Date.now();
       const lastMsgTime = this.rateLimits.get(client.id) || 0;
       if (now - lastMsgTime < 1000) {
@@ -1918,6 +1956,34 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     } catch (error) {
       client.emit('error', error.message);
     }
+  }
+
+  private isVoiceRoomModerator(room: any, userId: string) {
+    const moderators = Array.isArray(room?.moderators) ? room.moderators : [];
+    return moderators.some((moderator: any) =>
+      (moderator?._id?.toString() || moderator?.toString()) === userId,
+    );
+  }
+
+  private async broadcastVoicePkState(roomId: string) {
+    const pk = await this.voiceRoomsService.getVoiceRoomPk(roomId, true);
+    if (pk?.status !== 'active') return;
+    const payload = this.toVoiceRoomPkPayload(pk);
+    for (const id of [payload.roomA?._id, payload.roomB?._id]) if (id) this.server?.to(`voice-${id}`).emit('voiceRoomPkUpdated', payload);
+  }
+
+  private toVoiceRoomPkPayload(pk: any) {
+    const roomA = pk?.roomA;
+    const roomB = pk?.roomB;
+    const hostA = pk?.hostA;
+    const hostB = pk?.hostB;
+    return {
+      _id: pk?._id?.toString(), status: pk?.status, roomA,
+      roomB, hostA, hostB, startedAt: pk?.startedAt, endsAt: pk?.endsAt,
+      durationSeconds: pk?.durationSeconds, scores: pk?.scores,
+      result: pk?.result, endReason: pk?.endReason,
+      inviteExpiresAt: pk?.inviteExpiresAt, hostAudio: pk?.hostAudio, topGifters: pk?.topGifters,
+    };
   }
 
   private updateVoiceRoomViewerCount(roomId: string) {

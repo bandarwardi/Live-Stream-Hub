@@ -29,6 +29,9 @@ export class DirectMessage extends Document {
   @Prop({ type: MongooseSchema.Types.Mixed, default: null })
   giftData: any; // { id, name, price, icon }
 
+  @Prop({ required: false })
+  requestId?: string;
+
   @Prop({ default: false })
   isRead: boolean;
 
@@ -40,3 +43,7 @@ export const DirectMessageSchema = SchemaFactory.createForClass(DirectMessage);
 
 // Index to quickly fetch messages for a conversation
 DirectMessageSchema.index({ conversation: 1, createdAt: 1 });
+DirectMessageSchema.index(
+  { conversation: 1, sender: 1, requestId: 1 },
+  { unique: true, partialFilterExpression: { requestId: { $type: 'string' } } },
+);

@@ -10,14 +10,13 @@ import { Level } from './schemas/level.schema';
 import { CreateLevelDto } from './dto/create-level.dto';
 import { UpdateLevelDto } from './dto/update-level.dto';
 import { UsersService } from '../users/users.service';
-import { StoreService } from '../store/store.service';
+import { Rewards } from '../transactions/rewards';
 
 @Injectable()
 export class LevelsService {
   constructor(
     @InjectModel(Level.name) private levelModel: Model<Level>,
     private readonly usersService: UsersService,
-    private readonly storeService: StoreService,
   ) {}
 
   async create(createLevelDto: CreateLevelDto, badgeUrl?: string): Promise<Level> {
@@ -99,101 +98,9 @@ export class LevelsService {
    * Handles multi-level progression and awards coins, diamonds, and store items.
    */
   async processXPGain(userId: string, xpAmount: number, source: string) {
-    if (!Types.ObjectId.isValid(userId)) {
-      return { leveledUp: false, error: 'Invalid user ID' };
-    }
-
-    const user = await this.usersService.findById(userId);
-    if (!user) {
-      return { leveledUp: false, error: 'User not found' };
-    }
-
-    const currentXP = user.xp || 0;
-    const currentLevelNum = user.currentLevel || 1;
-    const newXP = currentXP + xpAmount;
-
-    // Atomically increment user XP
-    await this.usersService.addXP(userId, xpAmount);
-
-    // Find the level matching newXP
-    const targetLevel = await this.levelModel
-      .findOne({ minXP: { $lte: newXP } })
-      .sort({ level: -1 })
-      .exec();
-
-    if (!targetLevel || targetLevel.level <= currentLevelNum) {
-      return {
-        leveledUp: false,
-        oldLevel: currentLevelNum,
-        currentLevel: currentLevelNum,
-        xp: newXP,
-        gainedXP: xpAmount,
-        source,
-      };
-    }
-
-    // LEVEL UP DETECTED!
-    // Collect rewards for all intermediate levels passed
-    const gainedLevels = await this.levelModel
-      .find({
-        level: { $gt: currentLevelNum, $lte: targetLevel.level },
-      })
-      .sort({ level: 1 })
-      .exec();
-
-    let totalRewardedCoins = 0;
-    let totalRewardedDiamonds = 0;
-    const rewardedStoreItems: any[] = [];
-
-    for (const lvl of gainedLevels) {
-      if (lvl.rewardCoins > 0) {
-        totalRewardedCoins += lvl.rewardCoins;
-      }
-      if (lvl.rewardDiamonds > 0) {
-        totalRewardedDiamonds += lvl.rewardDiamonds;
-      }
-      if (lvl.rewardStoreItem) {
-        const storeItem = await this.storeService.findByName(lvl.rewardStoreItem);
-        const itemPayload = {
-          itemId: storeItem ? storeItem._id.toString() : lvl.rewardStoreItem,
-          name: storeItem ? storeItem.name : lvl.rewardStoreItem,
-          type: storeItem ? storeItem.type : 'frame',
-          imageUrl: storeItem ? storeItem.imageUrl : undefined,
-          animationUrl: storeItem ? storeItem.animationUrl : undefined,
-          source: `level_${lvl.level}_reward`,
-        };
-        await this.usersService.addInventoryItem(userId, itemPayload);
-        rewardedStoreItems.push(itemPayload);
-      }
-    }
-
-    if (totalRewardedCoins > 0) {
-      await this.usersService.addCoins(userId, totalRewardedCoins);
-    }
-    if (totalRewardedDiamonds > 0) {
-      await this.usersService.addDiamonds(userId, totalRewardedDiamonds);
-    }
-
-    // Update user's current level & badge
-    await this.usersService.updateLevel(
-      userId,
-      targetLevel.level,
-      targetLevel.badgeUrl,
-    );
-
-    return {
-      leveledUp: true,
-      oldLevel: currentLevelNum,
-      newLevel: targetLevel,
-      xp: newXP,
-      gainedXP: xpAmount,
-      source,
-      rewards: {
-        coins: totalRewardedCoins,
-        diamonds: totalRewardedDiamonds,
-        storeItems: rewardedStoreItems,
-      },
-    };
+    const db = this.levelModel.db;
+    const operation = new Types.ObjectId().toString();
+    return db.transaction(session => new Rewards(db, session, operation).xp(userId, xpAmount, source));
   }
 
   /**
@@ -238,7 +145,7 @@ export class LevelsService {
       nextLevel: nextLevel || null,
       progressPercent,
       xpToNextLevel: nextLevel ? Math.max(0, nextLevel.minXP - currentXP) : 0,
-      inventory: user.inventory || [],
+      inventory: await this.usersService.getInventorySnapshot(userId),
     };
   }
 }

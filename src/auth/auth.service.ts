@@ -2,6 +2,7 @@ import {
   Injectable,
   UnauthorizedException,
   BadRequestException,
+  ForbiddenException,
 } from '@nestjs/common';
 import { UsersService } from '../users/users.service';
 import { JwtService } from '@nestjs/jwt';
@@ -59,6 +60,7 @@ export class AuthService {
     }
 
     const { uid, email, name, picture, phone_number } = decodedToken;
+    const firebaseUser = await this.firebaseService.getAuth().getUser(uid);
 
     // Check by firebaseUid first (including deleted)
     let user = await this.usersService.findAnyByFirebaseUid(uid);
@@ -118,15 +120,40 @@ export class AuthService {
       throw new UnauthorizedException('هذا الحساب محظور.');
     }
 
+    user.authProviders = Array.from(
+      new Set((firebaseUser.providerData || []).map((provider) => provider.providerId)),
+    );
+
     await user.save();
 
     return this.generateTokens((user._id as any).toString(), user.username);
   }
 
+  async linkFirebaseProvider(userId: string, idToken: string) {
+    if (!idToken) throw new BadRequestException('Firebase token is required');
+    let decodedToken;
+    try {
+      decodedToken = await this.firebaseService.getAuth().verifyIdToken(idToken);
+    } catch {
+      throw new UnauthorizedException('Invalid Firebase token');
+    }
+
+    const user = await this.usersService.findById(userId);
+    if (!user || user.isDeleted || user.isBanned) {
+      throw new UnauthorizedException('Account is unavailable');
+    }
+    if (!user.firebaseUid || user.firebaseUid !== decodedToken.uid) {
+      throw new ForbiddenException('Firebase identity does not match this account');
+    }
+
+    const firebaseUser = await this.firebaseService.getAuth().getUser(decodedToken.uid);
+    return this.usersService.syncFirebaseLinkedProviders(userId, firebaseUser);
+  }
+
   async refresh(userId: string, refreshToken: string, family: string) {
     const user = await this.usersService.findById(userId);
-    if (!user) {
-      throw new UnauthorizedException('User not found');
+    if (!user || user.isDeleted || user.isBanned || !user.hashedRefreshToken || !user.refreshTokenFamily) {
+      throw new UnauthorizedException('Account is unavailable');
     }
 
     // Reuse detection

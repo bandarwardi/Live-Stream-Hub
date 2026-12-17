@@ -3,11 +3,17 @@ import { Document, Schema as MongooseSchema } from 'mongoose';
 
 @Schema({ timestamps: true })
 export class Broadcast extends Document {
+  @Prop({ type: String, uppercase: true, minlength: 2, maxlength: 2 })
+  countryCode?: string;
+
   @Prop({ required: true, maxlength: 200 })
   title: string;
 
   @Prop({ type: MongooseSchema.Types.ObjectId, ref: 'User', required: true })
   broadcaster: string;
+
+  @Prop({ type: String, select: false })
+  activeLockKey?: string;
 
   @Prop({ required: true, unique: true, maxlength: 100 })
   channelName: string;
@@ -18,13 +24,13 @@ export class Broadcast extends Document {
   @Prop({ default: null })
   thumbnailUrl: string;
 
-  @Prop({ default: true })
+  @Prop({ default: false })
   isLive: boolean;
 
   @Prop({
     type: String,
-    enum: ['live', 'disconnected', 'ended'],
-    default: 'live',
+    enum: ['preparing', 'live', 'disconnected', 'ended'],
+    default: 'preparing',
   })
   status: string;
 
@@ -33,6 +39,9 @@ export class Broadcast extends Document {
 
   @Prop({ default: 0 })
   viewerCount: number;
+
+  @Prop({ default: 0 })
+  totalGiftsReceived: number;
 
   @Prop({ default: 0 })
   peakViewerCount: number;
@@ -56,6 +65,13 @@ export class Broadcast extends Document {
         enum: ['idle', 'invited', 'active', 'ended'],
         default: 'idle',
       },
+      pkRole: { type: String, enum: ['hostA', 'hostB', null], default: null },
+      battleId: {
+        type: MongooseSchema.Types.ObjectId,
+        ref: 'BroadcastPkBattle',
+        default: null,
+      },
+      revision: { type: Number, default: 0 },
       opponentBroadcastId: {
         type: MongooseSchema.Types.ObjectId,
         ref: 'Broadcast',
@@ -84,6 +100,8 @@ export class Broadcast extends Document {
         default: null,
       },
       inviteExpiresAt: { type: Date, default: null },
+      endedAt: { type: Date, default: null },
+      endReason: { type: String, default: null },
       topGifters: {
         type: [
           {
@@ -103,6 +121,8 @@ export class Broadcast extends Document {
       opponentBroadcastId: null,
       opponentUserId: null,
       pkRole: null,
+      battleId: null,
+      revision: 0,
       startedAt: null,
       endsAt: null,
       durationSeconds: 600,
@@ -110,12 +130,16 @@ export class Broadcast extends Document {
       winnerId: null,
       result: null,
       inviteExpiresAt: null,
+      endedAt: null,
+      endReason: null,
       topGifters: [],
     }),
   })
   pk: {
     status: 'idle' | 'invited' | 'active' | 'ended';
     pkRole?: 'hostA' | 'hostB' | null;
+    battleId?: any;
+    revision?: number;
     opponentBroadcastId: any;
     opponentUserId: any;
     startedAt: Date | null;
@@ -125,6 +149,8 @@ export class Broadcast extends Document {
     winnerId: any;
     result: 'hostA' | 'hostB' | 'draw' | null;
     inviteExpiresAt: Date | null;
+    endedAt?: Date | null;
+    endReason?: string | null;
     topGifters?: Array<{
       userId: any;
       username: string;
@@ -137,10 +163,12 @@ export class Broadcast extends Document {
 }
 
 export const BroadcastSchema = SchemaFactory.createForClass(Broadcast);
+BroadcastSchema.index({ countryCode: 1, isLive: 1, status: 1, startedAt: -1, _id: -1 });
 
 // Indexes
 BroadcastSchema.index({ isLive: 1, startedAt: -1 });
 BroadcastSchema.index({ broadcaster: 1, startedAt: -1 });
+BroadcastSchema.index({ activeLockKey: 1 }, { unique: true, sparse: true });
 BroadcastSchema.index({ lastHeartbeat: 1 });
 BroadcastSchema.index({ category: 1, isLive: 1, startedAt: -1 });
 BroadcastSchema.index({ 'pk.status': 1 });

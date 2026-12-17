@@ -1,6 +1,6 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import { Model } from 'mongoose';
+import { Model, Types } from 'mongoose';
 import { Ticket } from './schemas/ticket.schema';
 import { CreateTicketDto } from './dto/create-ticket.dto';
 import { UpdateTicketDto } from './dto/update-ticket.dto';
@@ -89,6 +89,22 @@ export class TicketsService {
     }
 
     await ticket.save();
+    return this.findById(id);
+  }
+
+  async addUserReply(id: string, userId: string, replyDto: ReplyTicketDto): Promise<Ticket> {
+    if (!Types.ObjectId.isValid(id)) throw new BadRequestException('Invalid ticket ID');
+
+    const updated = await this.ticketModel.findOneAndUpdate(
+      { _id: id, user: userId, status: { $ne: 'closed' } },
+      {
+        $push: { replies: { senderId: userId, message: replyDto.message, createdAt: new Date() } },
+        $set: { status: 'in_progress' },
+      },
+      { new: true, runValidators: true },
+    ).exec();
+
+    if (!updated) throw new NotFoundException('Ticket not found or is no longer available for replies');
     return this.findById(id);
   }
 }

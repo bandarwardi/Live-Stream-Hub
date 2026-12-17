@@ -27,7 +27,7 @@ export class ConversationsController {
     if (!Types.ObjectId.isValid(id)) {
       throw new BadRequestException('Invalid conversation ID');
     }
-    return this.conversationsService.getConversationById(id);
+    return this.conversationsService.getConversationById(id, user.userId);
   }
 
   @Post(':userId')
@@ -56,9 +56,6 @@ export class ConversationsController {
     }
     const parsedLimit = limit ? parseInt(limit, 10) : 30;
 
-    // Mark as read when messages are fetched
-    await this.conversationsService.markAsRead(id, user.userId);
-
-    return this.conversationsService.getMessages(id, parsedLimit, cursor);
+    return this.conversationsService.getMessages(id, user.userId, parsedLimit, cursor);
   }
 }

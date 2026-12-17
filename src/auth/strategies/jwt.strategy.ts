@@ -23,12 +23,12 @@ export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
     if (payload.isAdmin) {
       const admin = await this.adminsService.findById(payload.sub);
       if (!admin) throw new UnauthorizedException('Admin not found');
-      return { userId: payload.sub, username: payload.username, isAdmin: true, role: payload.role };
+      return { userId: payload.sub, username: admin.username, isAdmin: true, role: admin.role };
     }
     
     const user = await this.usersService.findById(payload.sub);
-    if (!user) {
-      throw new UnauthorizedException('User not found');
+    if (!user || user.isDeleted || user.isBanned) {
+      throw new UnauthorizedException('User account is unavailable');
     }
     return { userId: payload.sub, username: payload.username };
   }

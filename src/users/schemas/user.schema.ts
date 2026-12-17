@@ -1,8 +1,11 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
-import { Document } from 'mongoose';
+import { Document, Schema as MongooseSchema } from 'mongoose';
 
 @Schema({ timestamps: true })
 export class User extends Document {
+  @Prop({ type: String, uppercase: true, minlength: 2, maxlength: 2 })
+  countryCode?: string;
+
   @Prop({ required: false, unique: true, sparse: true })
   username: string;
 
@@ -28,8 +31,14 @@ export class User extends Document {
   })
   authProvider: string;
 
+  @Prop({ type: [String], default: [] })
+  authProviders: string[];
+
   @Prop({ unique: true, sparse: true })
   firebaseUid: string;
+
+  @Prop({ type: [{ type: MongooseSchema.Types.ObjectId, ref: 'User' }], default: [] })
+  blockedUserIds: string[];
 
   @Prop({ default: null })
   bio: string;
@@ -48,6 +57,13 @@ export class User extends Document {
 
   @Prop({ default: 0 })
   diamonds: number;
+
+  // Set only after an administrative financial identity review.
+  @Prop({ type: Boolean, default: false, select: false })
+  payoutIdentityVerified: boolean;
+
+  @Prop({ type: Object, select: false })
+  funding?: import('../../earnings/funding').Funding;
 
   @Prop({ default: 0, min: 0 })
   xp: number;
@@ -85,7 +101,26 @@ export class User extends Document {
     animationUrl?: string;
     unlockedAt: Date;
     source: string;
+    durationDays?: number;
+    isPermanent?: boolean;
+    expiresAt?: Date | null;
+    transactionId?: string;
   }>;
+
+  @Prop({ type: Date, default: null, select: false })
+  storeInventoryMigratedAt?: Date | null;
+
+  @Prop({ type: Number, select: false })
+  inventoryVersion?: number;
+
+  @Prop({ type: Date, select: false })
+  inventoryRetryAt?: Date;
+
+  @Prop({ type: [String], select: false, default: undefined })
+  inventoryIssues?: string[];
+
+  @Prop({ type: Number, default: 0, select: false })
+  storeGiftVersion: number;
 
 
   @Prop({ default: false })
@@ -99,6 +134,9 @@ export class User extends Document {
 
   @Prop({ default: null })
   deletionGracePeriodUntil: Date;
+
+  @Prop({ type: Date, default: null, index: true })
+  deletionFinalizedAt: Date | null;
 
   @Prop({ default: null })
   usernameReservedUntil: Date;
@@ -145,9 +183,11 @@ export const UserSchema = SchemaFactory.createForClass(User);
 
 UserSchema.set('toJSON', {
   transform: function (doc, ret) {
+    delete (ret as any).funding;
     delete (ret as any).passwordHash;
     delete (ret as any).hashedRefreshToken;
     delete (ret as any).refreshTokenFamily;
+    delete (ret as any).blockedUserIds;
     return ret;
   },
 });
@@ -157,3 +197,5 @@ UserSchema.index({ username: 'text', bio: 'text' });
 UserSchema.index({ pkWinStreak: -1, pkBestStreak: -1, pkWins: -1 });
 UserSchema.index({ pkWins: -1, pkWinStreak: -1, pkBestStreak: -1 });
 UserSchema.index({ diamonds: -1 });
+UserSchema.index({ inventoryVersion: 1, inventoryRetryAt: 1 });
+UserSchema.index({ isDeleted: 1, deletionGracePeriodUntil: 1, deletionFinalizedAt: 1 });

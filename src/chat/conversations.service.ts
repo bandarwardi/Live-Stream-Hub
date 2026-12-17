@@ -2,18 +2,23 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  ForbiddenException,
+  Optional,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import { Model, Types } from 'mongoose';
+import { ClientSession, Model, Types } from 'mongoose';
 import { Conversation } from './schemas/conversation.schema';
 import { DirectMessage } from './schemas/direct-message.schema';
+import { UsersService } from '../users/users.service';
 
 @Injectable()
 export class ConversationsService {
+  onConversationRead?: (conversationId: string, readerId: string) => void;
   constructor(
     @InjectModel(Conversation.name)
     private conversationModel: Model<Conversation>,
     @InjectModel(DirectMessage.name) private messageModel: Model<DirectMessage>,
+    @Optional() private readonly usersService?: UsersService,
   ) {}
 
   async getConversations(userId: string) {
@@ -34,9 +39,9 @@ export class ConversationsService {
     return conversations;
   }
 
-  async getConversationById(id: string) {
+  async getConversationById(id: string, userId: string) {
     const conversation = await this.conversationModel
-      .findById(id)
+      .findOne({ _id: id, participants: userId })
       .populate(
         'participants',
         'username displayName avatarUrl isOnline lastSeen',
@@ -54,11 +59,18 @@ export class ConversationsService {
     return conversation;
   }
 
+  async hasBlockRelationship(firstUserId: string, secondUserId: string): Promise<boolean> {
+    return (await this.usersService?.hasBlockRelationship(firstUserId, secondUserId)) ?? false;
+  }
+
   async findOrCreateConversation(user1Id: string, user2Id: string) {
     if (user1Id === user2Id) {
       throw new BadRequestException(
         'Cannot start a conversation with yourself',
       );
+    }
+    if (await this.hasBlockRelationship(user1Id, user2Id)) {
+      throw new ForbiddenException('This user cannot be contacted');
     }
 
     let conversation = await this.conversationModel.findOne({
@@ -84,9 +96,21 @@ export class ConversationsService {
 
   async getMessages(
     conversationId: string,
+    userId: string,
     limit: number = 30,
     cursor?: string,
   ) {
+    const conversation = await this.conversationModel
+      .findOne({ _id: conversationId, participants: userId })
+      .select('_id')
+      .exec();
+
+    if (!conversation) {
+      throw new NotFoundException('Conversation not found');
+    }
+
+    await this.markAsRead(conversationId, userId);
+
     const query: any = { conversation: conversationId };
 
     if (cursor) {
@@ -119,16 +143,22 @@ export class ConversationsService {
     text?: string;
     mediaUrl?: string;
     giftData?: any;
-  }) {
+    requestId?: string;
+  }, session?: ClientSession) {
+    if (data.type === "gift" && !session) throw new BadRequestException("Gift transaction required");
     const conversation = await this.conversationModel.findById(
       data.conversationId,
-    );
+    ).session(session ?? null);
     if (!conversation) throw new NotFoundException('Conversation not found');
     const isParticipant = conversation.participants.some(
       (p) => p.toString() === data.senderId,
     );
     if (!isParticipant)
       throw new BadRequestException('User not part of conversation');
+    const recipientId = conversation.participants.find((p) => p.toString() !== data.senderId)?.toString();
+    if (!session && recipientId && await this.hasBlockRelationship(data.senderId, recipientId)) {
+      throw new ForbiddenException('This conversation is blocked');
+    }
 
     const message = new this.messageModel({
       conversation: data.conversationId,
@@ -137,9 +167,10 @@ export class ConversationsService {
       text: data.text || '',
       mediaUrl: data.mediaUrl || null,
       giftData: data.giftData || null,
+      requestId: data.requestId,
     });
 
-    const savedMessage = await message.save();
+    const savedMessage = await message.save({ session });
 
     // Increment unread counts for all OTHER participants
     const incUpdates: any = {};
@@ -154,18 +185,30 @@ export class ConversationsService {
       lastMessage: savedMessage._id,
       updatedAt: new Date(),
       $inc: Object.keys(incUpdates).length > 0 ? incUpdates : undefined,
-    });
+    }, { session });
 
     return this.messageModel
-      .findById(savedMessage._id)
+      .findById(savedMessage._id).session(session ?? null)
+      .populate('sender', 'username displayName avatarUrl')
+      .exec();
+  }
+
+  async findMessageByRequestId(conversationId: string, senderId: string, requestId: string) {
+    return this.messageModel
+      .findOne({ conversation: conversationId, sender: senderId, requestId })
       .populate('sender', 'username displayName avatarUrl')
       .exec();
   }
 
   async markAsRead(conversationId: string, userId: string) {
+    const result = await this.messageModel.updateMany(
+      { conversation: conversationId, sender: { $ne: userId }, isRead: false },
+      { $set: { isRead: true } },
+    );
     const updateKey = `unreadCounts.${userId}`;
     await this.conversationModel.findByIdAndUpdate(conversationId, {
       $set: { [updateKey]: 0 },
     });
+    if (result.modifiedCount > 0) this.onConversationRead?.(conversationId, userId);
   }
 }

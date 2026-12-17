@@ -25,6 +25,8 @@ import { LeaderboardsModule } from './leaderboards/leaderboards.module';
 import { NotificationsModule } from './notifications/notifications.module';
 import { ReportsModule } from './reports/reports.module';
 import { BannersModule } from './banners/banners.module';
+import { PayoutMethodsModule } from './payout-methods/payout-methods.module';
+import { WithdrawalsModule } from './withdrawals/withdrawals.module';
 
 @Module({
   imports: [
@@ -66,6 +68,8 @@ import { BannersModule } from './banners/banners.module';
     NotificationsModule,
     ReportsModule,
     BannersModule,
+    PayoutMethodsModule,
+    WithdrawalsModule,
   ],
   controllers: [HealthController],
   providers: [],

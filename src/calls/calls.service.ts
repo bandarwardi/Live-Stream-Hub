@@ -6,6 +6,7 @@ import {
   BadRequestException,
   Logger,
 } from '@nestjs/common';
+import { Interval } from '@nestjs/schedule';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import { Call } from './schemas/call.schema';
@@ -25,6 +26,28 @@ export class CallsService {
     private conversationsService: ConversationsService,
   ) {}
 
+  @Interval(10_000)
+  async expireRingingCalls() {
+    try {
+      const stale = await this.callModel.find({
+        status: 'ringing', createdAt: { $lte: new Date(Date.now() - 45_000) },
+      });
+      for (const call of stale) {
+        const expired = await this.callModel.findOneAndUpdate(
+          { _id: call._id, status: 'ringing' },
+          { $set: { status: 'missed', endedAt: new Date() } },
+          { returnDocument: 'after' },
+        );
+        if (!expired) continue;
+        for (const id of [expired.caller, expired.callee]) {
+          this.chatGateway.emitToUser(id.toString(), 'callEnded', { callId: expired._id });
+        }
+      }
+    } catch (error) {
+      this.logger.error('Could not expire ringing calls', error);
+    }
+  }
+
   async initiateCall(
     callerId: string,
     calleeId: string,
@@ -36,6 +59,10 @@ export class CallsService {
 
     if (callerId === calleeId) {
       throw new ConflictException('You cannot call yourself');
+    }
+
+    if (await this.conversationsService.hasBlockRelationship(callerId, calleeId)) {
+      throw new ForbiddenException('This user cannot be contacted');
     }
 
     // Check if either user is already in an active/ringing call
@@ -113,9 +140,11 @@ export class CallsService {
       );
     }
 
-    call.status = 'active';
-    call.startedAt = new Date();
-    const savedCall = await call.save();
+    const savedCall = await this.callModel.findOneAndUpdate(
+      { _id: callId, status: 'ringing', createdAt: { $gt: new Date(Date.now() - 45_000) } },
+      { $set: { status: 'active', startedAt: new Date() } }, { returnDocument: 'after' },
+    );
+    if (!savedCall) throw new ConflictException('The call is no longer ringing');
 
     this.chatGateway.emitToUser(call.caller.toString(), 'callAnswered', {
       callId: call._id,
@@ -141,9 +170,11 @@ export class CallsService {
       );
     }
 
-    call.status = 'rejected';
-    call.endedAt = new Date();
-    const savedCall = await call.save();
+    const savedCall = await this.callModel.findOneAndUpdate(
+      { _id: callId, status: 'ringing' },
+      { $set: { status: 'rejected', endedAt: new Date() } }, { returnDocument: 'after' },
+    );
+    if (!savedCall) throw new ConflictException('The call is no longer ringing');
 
     this.chatGateway.emitToUser(call.caller.toString(), 'callRejected', {
       callId: call._id,
@@ -189,7 +220,8 @@ export class CallsService {
       throw new ForbiddenException('You are not part of this call');
     }
 
-    if (call.status === 'ended') return call; // Already ended
+    if (['ended', 'missed', 'rejected'].includes(call.status)) return call;
+    const previousStatus = call.status;
 
     if (call.status === 'ringing') {
       call.status = call.caller.toString() === userId ? 'ended' : 'rejected';
@@ -205,7 +237,12 @@ export class CallsService {
       );
     }
 
-    const savedCall = await call.save();
+    const savedCall = await this.callModel.findOneAndUpdate(
+      { _id: callId, status: previousStatus },
+      { $set: { status: call.status, endedAt: call.endedAt, duration: call.duration } },
+      { returnDocument: 'after' },
+    );
+    if (!savedCall) throw new ConflictException('Call state changed. Try again.');
 
     const otherUserId =
       call.caller.toString() === userId

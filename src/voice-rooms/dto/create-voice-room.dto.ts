@@ -1,3 +1,4 @@
+import { IsISO31661Alpha2, ValidateIf } from 'class-validator';
 import {
   IsNotEmpty,
   IsString,
@@ -8,6 +9,14 @@ import {
 } from 'class-validator';
 
 export class CreateVoiceRoomDto {
+  @ValidateIf((_, value) => value !== undefined)
+  @IsISO31661Alpha2()
+  countryCode?: string;
+
+  @ValidateIf((_, value) => value !== undefined)
+  @IsIn(['pk'])
+  intent?: 'pk';
+
   @IsString()
   @IsNotEmpty()
   @MaxLength(200)

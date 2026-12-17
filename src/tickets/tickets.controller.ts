@@ -39,7 +39,7 @@ export class TicketsController {
     @Param('id') id: string,
     @Body() replyDto: ReplyTicketDto,
   ) {
-    return this.ticketsService.addReply(id, user.userId, replyDto);
+    return this.ticketsService.addUserReply(id, user.userId, replyDto);
   }
 
   @UseGuards(AdminAuthGuard)

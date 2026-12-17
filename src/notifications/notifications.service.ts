@@ -22,6 +22,14 @@ import { FirebaseService } from '../firebase/firebase.service';
 export class NotificationsService {
   private readonly logger = new Logger(NotificationsService.name);
 
+  public onFinancialStateChanged?: (event: {
+    userId: string;
+    kind: 'withdrawal' | 'earnings';
+    withdrawalId?: string;
+    status?: string;
+    refreshWallet?: boolean;
+  }) => void;
+
   // Callbacks hooked by ChatGateway
   public onNotificationCreated?: (notification: any) => void;
   public onAdminBroadcast?: (broadcast: any) => void;
@@ -39,15 +47,9 @@ export class NotificationsService {
    * Create, persist, and dispatch a notification both via Realtime Socket and Push (FCM)
    */
   async createAndSend(dto: CreateNotificationDto): Promise<NotificationDocument> {
-    if (!Types.ObjectId.isValid(dto.recipientId)) {
-      throw new BadRequestException('Invalid recipient ID');
-    }
+    this.validateRecipient(dto);
 
-    if (dto.senderId && !Types.ObjectId.isValid(dto.senderId)) {
-      throw new BadRequestException('Invalid sender ID');
-    }
-
-    const notification = new this.notificationModel({
+    const saved = await new this.notificationModel({
       recipient: new Types.ObjectId(dto.recipientId),
       sender: dto.senderId ? new Types.ObjectId(dto.senderId) : null,
       type: dto.type || NotificationType.SYSTEM,
@@ -55,9 +57,105 @@ export class NotificationsService {
       message: dto.message,
       data: dto.data || {},
       isRead: false,
-    });
+    }).save();
 
-    const saved = await notification.save();
+    return this.dispatchCreatedNotification(saved, dto);
+  }
+
+  async createAndSendOnce(dto: CreateNotificationDto, dedupeKey: string): Promise<NotificationDocument> {
+    this.validateRecipient(dto);
+    if (!dedupeKey || dedupeKey.length > 200) throw new BadRequestException('Invalid notification key');
+
+    let saved: NotificationDocument;
+    try {
+      saved = await new this.notificationModel({
+        recipient: new Types.ObjectId(dto.recipientId),
+        sender: dto.senderId ? new Types.ObjectId(dto.senderId) : null,
+        type: dto.type || NotificationType.SYSTEM,
+        title: dto.title,
+        message: dto.message,
+        data: dto.data || {},
+        isRead: false,
+        dedupeKey,
+      }).save();
+    } catch (error: any) {
+      if (error?.code !== 11000) throw error;
+      const existing = await this.notificationModel.findOne({ dedupeKey }).exec();
+      if (existing) return existing;
+      throw error;
+    }
+
+    return this.dispatchCreatedNotification(saved, dto);
+  }
+
+  async notifyWithdrawalStatus(userId: string, withdrawalId: string, status: string) {
+    const messages: Record<string, { title: string; message: string }> = {
+      pending: { title: 'تم إنشاء طلب السحب', message: 'استلمنا طلب السحب الخاص بك.' },
+      under_review: { title: 'بدأت مراجعة طلب السحب', message: 'طلب السحب قيد المراجعة الآن.' },
+      approved: { title: 'تمت الموافقة على طلب السحب', message: 'تمت الموافقة على طلبك وسيستمر إلى خطوة الدفع.' },
+      processing: { title: 'بدأ تنفيذ الدفع', message: 'بدأ تنفيذ الدفع لطلب السحب الخاص بك.' },
+      paid: { title: 'اكتمل دفع طلب السحب', message: 'تم تأكيد دفع طلب السحب الخاص بك.' },
+      rejected: { title: 'تم رفض طلب السحب', message: 'تم رفض طلب السحب. افتح التفاصيل للاطلاع على الحالة.' },
+      cancelled: { title: 'تم إلغاء طلب السحب', message: 'تم إلغاء طلب السحب وإعادة المبلغ المؤهل إلى رصيدك.' },
+      failed: { title: 'تعذر إتمام طلب السحب', message: 'تعذر إتمام الدفع وأُعيد المبلغ المؤهل إلى رصيدك.' },
+      reconciliation_required: { title: 'طلب السحب قيد المطابقة', message: 'نتيجة الدفع غير مؤكدة؛ سيبقى الطلب قيد المراجعة.' },
+    };
+    const content = messages[status];
+    if (!content || !Types.ObjectId.isValid(userId) || !Types.ObjectId.isValid(withdrawalId)) return;
+    try {
+      await this.createAndSendOnce({
+        recipientId: userId,
+        type: NotificationType.WITHDRAWAL_UPDATED,
+        title: content.title,
+        message: content.message,
+        data: { kind: 'withdrawal', withdrawalId, status },
+      }, `withdrawal:${withdrawalId}:${status}`);
+    } catch (error: any) {
+      this.logger.warn(`Withdrawal notification deferred for ${withdrawalId}: ${error?.message ?? 'unknown error'}`);
+    }
+  }
+
+  async notifyEarningsAvailable(userId: string, diamonds: number, batchKey: string) {
+    if (!Types.ObjectId.isValid(userId) || !Number.isSafeInteger(diamonds) || diamonds <= 0) return;
+    try {
+      await this.createAndSendOnce({
+        recipientId: userId,
+        type: NotificationType.EARNINGS_AVAILABLE,
+        title: 'تمت تسوية أرباح جديدة',
+        message: `أُضيف ${diamonds.toLocaleString('en-US')} ألماس مؤهل إلى رصيد أرباحك.`,
+        data: { kind: 'earnings', route: 'income', eligibleDiamonds: diamonds },
+      }, `earnings:${userId}:${batchKey}`);
+    } catch (error: any) {
+      this.logger.warn(`Earnings notification deferred for ${userId}: ${error?.message ?? 'unknown error'}`);
+    }
+  }
+
+  emitFinancialStateChanged(event: {
+    userId: string;
+    kind: 'withdrawal' | 'earnings';
+    withdrawalId?: string;
+    status?: string;
+    refreshWallet?: boolean;
+  }) {
+    if (!Types.ObjectId.isValid(event?.userId)) return;
+    try {
+      this.onFinancialStateChanged?.(event);
+    } catch (error: any) {
+      this.logger.warn(`Financial socket update deferred for ${event.userId}: ${error?.message ?? 'unknown error'}`);
+    }
+  }
+
+  private validateRecipient(dto: CreateNotificationDto) {
+    if (!Types.ObjectId.isValid(dto.recipientId)) {
+      throw new BadRequestException('Invalid recipient ID');
+    }
+
+    if (dto.senderId && !Types.ObjectId.isValid(dto.senderId)) {
+      throw new BadRequestException('Invalid sender ID');
+    }
+  }
+
+  private async dispatchCreatedNotification(saved: NotificationDocument, dto: CreateNotificationDto): Promise<NotificationDocument> {
     const populated = await this.notificationModel
       .findById(saved._id)
       .populate('sender', 'username displayName avatarUrl')
@@ -76,15 +174,21 @@ export class NotificationsService {
     try {
       const recipientUser = await this.usersService.findById(dto.recipientId);
       if (recipientUser && recipientUser.pushToken) {
+        const pushData: Record<string, string> = {
+          type: dto.type || NotificationType.SYSTEM,
+          notificationId: saved._id.toString(),
+        };
+        for (const [key, value] of Object.entries(dto.data ?? {})) {
+          if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+            pushData[key] = String(value);
+          }
+        }
+        if (dto.data) pushData.extra = JSON.stringify(dto.data);
         await this.firebaseService.sendPushNotification(
           recipientUser.pushToken,
           dto.title,
           dto.message,
-          {
-            type: dto.type || NotificationType.SYSTEM,
-            notificationId: saved._id.toString(),
-            ...(dto.data ? { extra: JSON.stringify(dto.data) } : {}),
-          },
+          pushData,
         );
       }
     } catch (pushErr) {

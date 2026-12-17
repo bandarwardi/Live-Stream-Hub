@@ -7,6 +7,7 @@ import {
   S3Client,
   PutObjectCommand,
   GetObjectCommand,
+  DeleteObjectCommand,
 } from '@aws-sdk/client-s3';
 import { v4 as uuidv4 } from 'uuid';
 
@@ -33,7 +34,10 @@ export class StorageService {
       throw new Error('S3_BUCKET is not configured.');
     }
 
-    const ext = file.originalname.split('.').pop() || 'jpg';
+    const ext = (file.originalname.split('.').pop() || 'bin')
+      .toLowerCase()
+      .replace(/[^a-z0-9]/g, '')
+      .slice(0, 10) || 'bin';
     const filename = `${folder}/${uuidv4()}.${ext}`;
 
     const command = new PutObjectCommand({
@@ -74,6 +78,48 @@ export class StorageService {
     } catch (error) {
       this.logger.error(`Error getting file from S3: ${error.message}`);
       throw new InternalServerErrorException('Error retrieving file');
+    }
+  }
+
+  async deleteRoomCover(url: string): Promise<void> {
+    try {
+      const pathname = new URL(url).pathname;
+      const marker = '/storage/room-covers/';
+      const markerIndex = pathname.indexOf(marker);
+      if (markerIndex < 0) return;
+      const key = decodeURIComponent(pathname.slice(markerIndex + '/storage/'.length));
+      if (!key.startsWith('room-covers/')) return;
+      await this.s3Client.send(new DeleteObjectCommand({ Bucket: this.bucketName, Key: key }));
+    } catch (error) {
+      this.logger.warn(`Could not remove superseded room cover: ${error instanceof Error ? error.message : 'storage error'}`);
+    }
+  }
+
+  async deleteRoomMusic(url: string): Promise<void> {
+    try {
+      const pathname = new URL(url).pathname;
+      const marker = '/storage/room-music/';
+      const markerIndex = pathname.indexOf(marker);
+      if (markerIndex < 0) return;
+      const key = decodeURIComponent(pathname.slice(markerIndex + '/storage/'.length));
+      if (!key.startsWith('room-music/')) return;
+      await this.s3Client.send(new DeleteObjectCommand({ Bucket: this.bucketName, Key: key }));
+    } catch (error) {
+      this.logger.warn(`Could not remove unused room music: ${error instanceof Error ? error.message : 'storage error'}`);
+    }
+  }
+
+  async deleteBroadcastCover(url: string): Promise<void> {
+    try {
+      const pathname = new URL(url).pathname;
+      const marker = '/storage/broadcast-covers/';
+      const markerIndex = pathname.indexOf(marker);
+      if (markerIndex < 0) return;
+      const key = decodeURIComponent(pathname.slice(markerIndex + '/storage/'.length));
+      if (!key.startsWith('broadcast-covers/')) return;
+      await this.s3Client.send(new DeleteObjectCommand({ Bucket: this.bucketName, Key: key }));
+    } catch (error) {
+      this.logger.warn(`Could not remove broadcast cover: ${error instanceof Error ? error.message : 'storage error'}`);
     }
   }
 }
