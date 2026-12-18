@@ -1,3 +1,4 @@
+import { StoreDisplay } from './store-display';
 import { funding, saveFunding, spendCoins } from '../earnings/funding';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
@@ -36,7 +37,15 @@ export class StoreService {
     private readonly transactionsService: TransactionsService,
   ) {}
 
+  private async validateCategory(id?: string | null) {
+    if (id == null) return;
+    if (!Types.ObjectId.isValid(id) || !await this.storeItemModel.db.model(StoreDisplay.name)
+      .exists({ key: 'store', 'categories._id': new Types.ObjectId(id) }))
+      throw new BadRequestException('Unknown store category');
+  }
+
   async create(dto: CreateStoreItemDto, imageUrl: string, animationUrl?: string) {
+    await this.validateCategory(dto.categoryId);
     this.validatePrice(dto.price);
     const permanent = dto.isPermanent === true;
     const durationDays = permanent ? 0 : dto.durationDays;
@@ -677,6 +686,10 @@ export class StoreService {
     }
     item.isPermanent = permanent;
     item.durationDays = permanent ? 0 : duration;
+    if (dto.categoryId !== undefined) {
+      await this.validateCategory(dto.categoryId);
+      item.categoryId = dto.categoryId;
+    }
     if (dto.type !== undefined) item.type = dto.type;
     if (dto.isActive !== undefined) item.isActive = dto.isActive;
     if (imageUrl !== undefined) item.imageUrl = imageUrl;

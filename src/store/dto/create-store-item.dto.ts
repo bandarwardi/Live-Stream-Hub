@@ -1,4 +1,4 @@
-import { IsString, IsNumber, IsOptional, IsBoolean, Min, IsIn } from 'class-validator';
+import { IsMongoId, IsString, IsNumber, IsOptional, IsBoolean, Min, IsIn } from 'class-validator';
 import { Type, Transform } from 'class-transformer';
 
 export class CreateStoreItemDto {
@@ -27,6 +27,11 @@ export class CreateStoreItemDto {
   @IsString()
   @IsIn(['frame', 'entry_effect', 'chat_bubble'])
   type: string;
+
+  @Transform(({ value }) => value === '' ? null : value)
+  @IsOptional()
+  @IsMongoId()
+  categoryId?: string | null;
 
   @Transform(({ value }) => value === 'true' || value === true || value === '1' || value === 1)
   @IsBoolean()

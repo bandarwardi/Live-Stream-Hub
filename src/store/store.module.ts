@@ -1,3 +1,4 @@
+import { StoreDisplay, StoreDisplaySchema, StoreDisplayController, StoreDisplayService } from './store-display';
 import { Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
 import { StoreService } from './store.service';
@@ -14,6 +15,7 @@ import { TransactionsModule } from '../transactions/transactions.module';
 @Module({
   imports: [
     MongooseModule.forFeature([
+      { name: StoreDisplay.name, schema: StoreDisplaySchema },
       { name: StoreItem.name, schema: StoreItemSchema },
       { name: InventoryItem.name, schema: InventoryItemSchema },
       { name: Transaction.name, schema: TransactionSchema },
@@ -24,8 +26,8 @@ import { TransactionsModule } from '../transactions/transactions.module';
     NotificationsModule,
     TransactionsModule,
   ],
-  controllers: [StoreController],
-  providers: [StoreService],
+  controllers: [StoreController, StoreDisplayController],
+  providers: [StoreService, StoreDisplayService],
   exports: [StoreService],
 })
 export class StoreModule {}

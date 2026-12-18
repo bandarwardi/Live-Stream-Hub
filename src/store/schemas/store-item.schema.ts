@@ -27,6 +27,9 @@ export class StoreItem extends Document {
   @Prop({ required: true, enum: ['frame', 'entry_effect', 'chat_bubble'] })
   type: string;
 
+  @Prop({ type: String, default: null })
+  categoryId?: string | null;
+
   @Prop({ default: true })
   isActive: boolean;
 
