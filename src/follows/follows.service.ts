@@ -32,14 +32,14 @@ export class FollowsService {
         .findById(followerId)
         .then((followerUser) => {
           const name =
-            followerUser?.displayName || followerUser?.username || 'مستخدم جديد';
+            followerUser?.displayName || followerUser?.username || 'Someone';
           this.notificationsService
             .createAndSend({
               recipientId: followingId,
               senderId: followerId,
               type: NotificationType.NEW_FOLLOWER,
-              title: 'متابع جديد 👤',
-              message: `بدأ ${name} بمتابعتك`,
+              title: 'New follower 👤',
+              message: `${name} started following you.`,
               data: { userId: followerId },
             })
             .catch(() => {});

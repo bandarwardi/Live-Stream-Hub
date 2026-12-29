@@ -61,6 +61,23 @@ export class UsersService {
     };
   }
 
+  /** Newest first. Deleted and banned accounts are left out because they cannot be unblocked. */
+  async getBlockedUsers(viewerId: string) {
+    const viewer = await this.userModel.findById(viewerId).select('blockedUserIds').lean();
+    if (!viewer) throw new NotFoundException('User not found');
+    const ids = (viewer.blockedUserIds ?? []).map(String).filter((id) => Types.ObjectId.isValid(id)).reverse();
+    if (!ids.length) return [];
+    const users = await this.userModel
+      .find({ _id: { $in: ids }, isDeleted: { $ne: true }, isBanned: { $ne: true } })
+      .select('username displayName avatarUrl')
+      .lean();
+    const byId = new Map(users.map((user) => [String(user._id), user]));
+    return ids.flatMap((id) => {
+      const user = byId.get(id);
+      return user ? [{ _id: id, username: user.username, displayName: user.displayName, avatarUrl: user.avatarUrl }] : [];
+    });
+  }
+
   async setBlockedUser(viewerId: string, targetId: string, blocked: boolean) {
     if (!Types.ObjectId.isValid(viewerId) || !Types.ObjectId.isValid(targetId)) {
       throw new BadRequestException('Invalid user ID');
@@ -282,7 +299,7 @@ export class UsersService {
           _id: { $ne: user._id }, originalUsername: data.username,
           usernameReservedUntil: { $gt: new Date() },
         });
-        if (reserved) throw new ConflictException('اسم المستخدم محجوز مؤقتًا بعد حذف الحساب');
+        if (reserved) throw new ConflictException('This username is temporarily reserved. Choose another one.');
       }
 
       const merged = { ...user.toObject(), ...data };
@@ -297,7 +314,7 @@ export class UsersService {
       if (err.code === 11000) {
         const field = Object.keys(err.keyPattern)[0];
         throw new ConflictException(
-          `هذا ال${field} مستخدم بالفعل من قبل حساب آخر`,
+          `This ${field} is already used by another account.`,
         );
       }
       throw err;
@@ -307,7 +324,7 @@ export class UsersService {
   async softDeleteUser(userId: string): Promise<{ success: true }> {
     const user = await this.userModel.findById(userId);
     if (!user || user.isDeleted) {
-      throw new NotFoundException('الحساب غير موجود');
+      throw new NotFoundException('Account not found.');
     }
 
     user.isDeleted = true;
@@ -388,7 +405,7 @@ export class UsersService {
           models.Ticket?.deleteMany({ user: account._id }),
           models.Ticket?.updateMany(
             { 'replies.senderId': account._id },
-            { $set: { 'replies.$[reply].message': 'تم حذف محتوى هذا الرد' } },
+            { $set: { 'replies.$[reply].message': 'This reply was removed.' } },
             { arrayFilters: [{ 'reply.senderId': account._id }] },
           ),
           this.userModel.updateMany({ blockedUserIds: String(account._id) }, { $pull: { blockedUserIds: String(account._id) } }),
@@ -401,7 +418,7 @@ export class UsersService {
           deletionGracePeriodUntil: { $lte: finalizedAt }, deletionFinalizedAt: null,
         }, {
           $set: {
-            username: anonymousUsername, displayName: 'حساب محذوف', bio: null,
+            username: anonymousUsername, displayName: 'Deleted account', bio: null,
             avatarUrl: null, coverUrl: null, countryCode: null, gender: null, birthdate: null,
             emailVerified: false, phoneVerified: false, authProviders: [], authProvider: 'firebase',
             // Keep financial and XP balances aligned with the immutable ledger.
@@ -429,18 +446,18 @@ export class UsersService {
   async syncFirebaseLinkedProviders(userId: string, firebaseUser: UserRecord): Promise<User> {
     const user = await this.userModel.findById(userId).exec();
     if (!user || user.isDeleted || user.isBanned) {
-      throw new NotFoundException('الحساب غير موجود');
+      throw new NotFoundException('Account not found.');
     }
 
     const email = firebaseUser.email?.trim().toLowerCase();
     const phone = firebaseUser.phoneNumber?.trim();
     if (email) {
       const existingEmail = await this.userModel.findOne({ email, _id: { $ne: user._id } }).select('_id').exec();
-      if (existingEmail) throw new ConflictException('هذا البريد مستخدم بالفعل من قبل حساب آخر');
+      if (existingEmail) throw new ConflictException('This email is already used by another account.');
     }
     if (phone) {
       const existingPhone = await this.userModel.findOne({ phone, _id: { $ne: user._id } }).select('_id').exec();
-      if (existingPhone) throw new ConflictException('هذا الرقم مستخدم بالفعل من قبل حساب آخر');
+      if (existingPhone) throw new ConflictException('This phone number is already used by another account.');
     }
 
     user.authProviders = Array.from(new Set((firebaseUser.providerData || []).map((provider) => provider.providerId)));
@@ -462,7 +479,7 @@ export class UsersService {
         .verifyIdToken(token);
       const user = await this.userModel.findById(userId).exec();
       if (!user || user.isDeleted || user.firebaseUid !== decodedToken.uid) {
-        throw new BadRequestException('رمز التحقق لا يخص الحساب الحالي');
+        throw new BadRequestException('This verification code belongs to a different account.');
       }
       const phoneNumber = decodedToken.phone_number;
 
@@ -479,7 +496,7 @@ export class UsersService {
       });
 
       if (existingUser) {
-        throw new ConflictException('هذا الرقم مستخدم وموثق في حساب آخر');
+        throw new ConflictException('This phone number is already verified on another account.');
       }
 
       user.phone = phoneNumber;
@@ -493,7 +510,7 @@ export class UsersService {
       ) {
         throw error;
       }
-      throw new BadRequestException('فشل التحقق من الرمز مع Firebase');
+      throw new BadRequestException('The phone number could not be verified. Request a new code and try again.');
     }
   }
 

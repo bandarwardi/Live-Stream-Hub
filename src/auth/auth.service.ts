@@ -112,12 +112,12 @@ export class AuthService {
         user.usernameReservedUntil = null as any;
         user.originalUsername = null as any;
       } else {
-        throw new UnauthorizedException('هذا الحساب محذوف نهائياً.');
+        throw new UnauthorizedException('This account has been permanently deleted.');
       }
     }
 
     if (user.isBanned) {
-      throw new UnauthorizedException('هذا الحساب محظور.');
+      throw new UnauthorizedException('This account has been suspended.');
     }
 
     user.authProviders = Array.from(

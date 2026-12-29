@@ -82,6 +82,6 @@ export class AuthController {
   @Delete('account')
   async deleteAccount(@CurrentUser() user: any) {
     await this.usersService.softDeleteUser(user.userId);
-    return { success: true, message: 'تم تعطيل الحساب، وستُحذف بياناته نهائيًا بعد 7 أيام. يمكنك استعادته بتسجيل الدخول خلال المهلة.' };
+    return { success: true, message: 'Your account is deactivated and its data will be permanently deleted after 7 days. Sign in before then to restore it.' };
   }
 }

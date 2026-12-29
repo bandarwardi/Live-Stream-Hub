@@ -90,15 +90,15 @@ export class NotificationsService {
 
   async notifyWithdrawalStatus(userId: string, withdrawalId: string, status: string) {
     const messages: Record<string, { title: string; message: string }> = {
-      pending: { title: 'تم إنشاء طلب السحب', message: 'استلمنا طلب السحب الخاص بك.' },
-      under_review: { title: 'بدأت مراجعة طلب السحب', message: 'طلب السحب قيد المراجعة الآن.' },
-      approved: { title: 'تمت الموافقة على طلب السحب', message: 'تمت الموافقة على طلبك وسيستمر إلى خطوة الدفع.' },
-      processing: { title: 'بدأ تنفيذ الدفع', message: 'بدأ تنفيذ الدفع لطلب السحب الخاص بك.' },
-      paid: { title: 'اكتمل دفع طلب السحب', message: 'تم تأكيد دفع طلب السحب الخاص بك.' },
-      rejected: { title: 'تم رفض طلب السحب', message: 'تم رفض طلب السحب. افتح التفاصيل للاطلاع على الحالة.' },
-      cancelled: { title: 'تم إلغاء طلب السحب', message: 'تم إلغاء طلب السحب وإعادة المبلغ المؤهل إلى رصيدك.' },
-      failed: { title: 'تعذر إتمام طلب السحب', message: 'تعذر إتمام الدفع وأُعيد المبلغ المؤهل إلى رصيدك.' },
-      reconciliation_required: { title: 'طلب السحب قيد المطابقة', message: 'نتيجة الدفع غير مؤكدة؛ سيبقى الطلب قيد المراجعة.' },
+      pending: { title: 'Withdrawal requested', message: 'We received your withdrawal request.' },
+      under_review: { title: 'Withdrawal under review', message: 'Your withdrawal request is being reviewed.' },
+      approved: { title: 'Withdrawal approved', message: 'Your withdrawal was approved and is moving to payment.' },
+      processing: { title: 'Payment started', message: 'Payment for your withdrawal is on its way.' },
+      paid: { title: 'Withdrawal paid', message: 'Your withdrawal payment is confirmed.' },
+      rejected: { title: 'Withdrawal rejected', message: 'Your withdrawal was rejected. Open the details to see its status.' },
+      cancelled: { title: 'Withdrawal cancelled', message: 'Your withdrawal was cancelled and the diamonds are back in your balance.' },
+      failed: { title: 'Withdrawal failed', message: 'The payment could not be completed and the diamonds are back in your balance.' },
+      reconciliation_required: { title: 'Payment being checked', message: 'The payment result is not confirmed yet. Your request stays under review.' },
     };
     const content = messages[status];
     if (!content || !Types.ObjectId.isValid(userId) || !Types.ObjectId.isValid(withdrawalId)) return;
@@ -121,8 +121,8 @@ export class NotificationsService {
       await this.createAndSendOnce({
         recipientId: userId,
         type: NotificationType.EARNINGS_AVAILABLE,
-        title: 'تمت تسوية أرباح جديدة',
-        message: `أُضيف ${diamonds.toLocaleString('en-US')} ألماس مؤهل إلى رصيد أرباحك.`,
+        title: 'New earnings available',
+        message: `${diamonds.toLocaleString('en-US')} diamonds are now available to withdraw.`,
         data: { kind: 'earnings', route: 'income', eligibleDiamonds: diamonds },
       }, `earnings:${userId}:${batchKey}`);
     } catch (error: any) {

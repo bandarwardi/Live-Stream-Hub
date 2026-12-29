@@ -14,17 +14,17 @@ export class CompleteProfileDto {
   countryCode?: string;
 
   @IsString()
-  @Length(3, 20, { message: 'اسم المستخدم يجب أن يكون بين 3 و 20 حرفاً' })
+  @Length(3, 20, { message: 'Username must be 3 to 20 characters.' })
   @Matches(/^[a-z0-9_]+$/, {
     message:
-      'اسم المستخدم يجب أن يحتوي على أحرف إنجليزية صغيرة، أرقام، وشرطة سفلية فقط',
+      'Username can only use lowercase English letters, numbers and underscores.',
   })
-  @NotContains('admin', { message: 'اسم المستخدم غير متاح' })
-  @NotContains('support', { message: 'اسم المستخدم غير متاح' })
+  @NotContains('admin', { message: 'This username is not available.' })
+  @NotContains('support', { message: 'This username is not available.' })
   username: string;
 
   @IsOptional()
-  @IsEmail({}, { message: 'البريد الإلكتروني غير صحيح' })
+  @IsEmail({}, { message: 'Enter a valid email address.' })
   email?: string;
 
   @IsOptional()
@@ -41,7 +41,7 @@ export class CompleteProfileDto {
 
   @IsOptional()
   @IsString()
-  @Length(2, 50, { message: 'الاسم يجب أن يكون بين 2 و 50 حرفاً' })
+  @Length(2, 50, { message: 'Display name must be 2 to 50 characters.' })
   displayName?: string;
 
   @IsOptional()
@@ -54,6 +54,6 @@ export class CompleteProfileDto {
 
   @IsOptional()
   @IsString()
-  @Length(0, 300, { message: 'النبذة يجب أن تكون أقل من 300 حرف' })
+  @Length(0, 300, { message: 'Bio must be 300 characters or fewer.' })
   bio?: string;
 }

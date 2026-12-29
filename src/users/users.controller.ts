@@ -71,6 +71,12 @@ export class UsersController {
   }
 
   @UseGuards(JwtAuthGuard)
+  @Get('me/blocks')
+  async getBlockedUsers(@CurrentUser() user: any) {
+    return this.usersService.getBlockedUsers(user.userId);
+  }
+
+  @UseGuards(JwtAuthGuard)
   @Get('me/blocks/:targetUserId')
   async getBlockStatus(@CurrentUser() user: any, @Param('targetUserId') targetUserId: string) {
     return this.usersService.getBlockStatus(user.userId, targetUserId);

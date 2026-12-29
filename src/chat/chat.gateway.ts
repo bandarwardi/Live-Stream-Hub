@@ -649,8 +649,8 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
             .createAndSend({
               recipientId: broadcasterId,
               type: NotificationType.LEVEL_UP,
-              title: 'ترقية المستوى! 🌟',
-              message: `تهانينا! لقد وصلت إلى المستوى ${hostXPResult.newLevel.level}`,
+              title: 'Level up! 🌟',
+              message: `Congratulations! You reached level ${hostXPResult.newLevel.level}.`,
               data: { level: hostXPResult.newLevel.level },
             })
             .catch((e) =>
@@ -683,8 +683,8 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
             .createAndSend({
               recipientId: user.userId,
               type: NotificationType.LEVEL_UP,
-              title: 'ترقية المستوى! 🌟',
-              message: `تهانينا! لقد وصلت إلى المستوى ${senderXPResult.newLevel.level}`,
+              title: 'Level up! 🌟',
+              message: `Congratulations! You reached level ${senderXPResult.newLevel.level}.`,
               data: { level: senderXPResult.newLevel.level },
             })
             .catch((e) =>
@@ -712,8 +712,8 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
           recipientId: broadcasterId,
           senderId: user.userId,
           type: NotificationType.GIFT_RECEIVED,
-          title: 'هدية جديدة 🎁',
-          message: `أرسل لك ${user.displayName || user.username} هدية ${verifiedGift.name}`,
+          title: 'New gift 🎁',
+          message: `${user.displayName || user.username} sent you ${verifiedGift.name}.`,
           data: {
             broadcastId,
             giftId: verifiedGift.id,
@@ -858,8 +858,8 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
             recipientId: opponentBroadcasterId,
             senderId: user.userId,
             type: NotificationType.PK_INVITE,
-            title: 'دعوة تحدي PK ⚔️',
-            message: `دعاك ${user.displayName || user.username} لخوض تحدي PK مباشر!`,
+            title: 'PK battle invite ⚔️',
+            message: `${user.displayName || user.username} invited you to a live PK battle.`,
             data: {
               fromBroadcastId: broadcastId,
               toBroadcastId: opponentBroadcastId,
