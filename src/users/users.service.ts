@@ -356,6 +356,8 @@ export class UsersService {
 
         await Promise.all([
           models.InventoryItem?.deleteMany({ user: account._id }),
+          // Withdrawals keep their own copy of the destination they were paid to.
+          models.PayoutMethod?.deleteMany({ owner: account._id }),
           models.Follow?.deleteMany({ $or: [{ follower: account._id }, { following: account._id }] }),
           models.Notification?.deleteMany({ $or: [{ recipient: account._id }, { sender: account._id }] }),
           models.RoomInvitation?.deleteMany({ $or: [{ inviter: account._id }, { recipient: account._id }] }),
