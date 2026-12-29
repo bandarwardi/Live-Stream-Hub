@@ -75,13 +75,32 @@ export class FirebaseService implements OnModuleInit {
     title: string,
     body: string,
     data?: any,
+    /** For alerts that are useless once stale, such as a ringing call. */
+    options?: { urgentForMs?: number },
   ) {
     if (!this.firebaseApp) return;
+    const urgentForMs = options?.urgentForMs;
     try {
       await this.getMessaging().send({
         token,
         notification: { title, body },
         data: data || {},
+        ...(urgentForMs
+          ? {
+              android: {
+                priority: 'high' as const,
+                ttl: urgentForMs,
+                notification: { priority: 'max' as const, defaultSound: true, defaultVibrateTimings: true },
+              },
+              apns: {
+                headers: {
+                  'apns-priority': '10',
+                  'apns-expiration': String(Math.floor((Date.now() + urgentForMs) / 1000)),
+                },
+                payload: { aps: { sound: 'default' } },
+              },
+            }
+          : {}),
       });
     } catch (error) {
       this.logger.error('Error sending push notification:', error);

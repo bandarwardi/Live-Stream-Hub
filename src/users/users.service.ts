@@ -259,6 +259,19 @@ export class UsersService {
     return null;
   }
 
+  /** A device token belongs to the account signed in on that device, and to no other. */
+  async setPushToken(userId: string, pushToken: string): Promise<void> {
+    await this.userModel.updateMany(
+      { pushToken, _id: { $ne: userId } },
+      { $set: { pushToken: null } },
+    );
+    await this.userModel.updateOne({ _id: userId }, { $set: { pushToken } });
+  }
+
+  async clearPushToken(userId: string): Promise<void> {
+    await this.userModel.updateOne({ _id: userId }, { $set: { pushToken: null } });
+  }
+
   async updateProfile(userId: string, data: Partial<User>) {
     try {
       const user = await this.userModel.findById(userId);
@@ -314,6 +327,7 @@ export class UsersService {
     // Clear active sessions
     user.hashedRefreshToken = null as any;
     user.refreshTokenFamily = null as any;
+    user.pushToken = null as any;
     user.isOnline = false;
     user.lastSeen = new Date();
 

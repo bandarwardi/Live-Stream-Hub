@@ -178,6 +178,7 @@ export class AuthService {
 
   async logout(userId: string) {
     await this.usersService.updateRefreshTokenFamily(userId, null, null);
+    await this.usersService.clearPushToken(userId);
     return { success: true };
   }
 

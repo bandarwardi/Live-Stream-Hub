@@ -112,8 +112,11 @@ export class UsersController {
     @CurrentUser() user: any,
     @Body('token') pushToken: string,
   ) {
-    if (!pushToken) throw new BadRequestException('Push token is required');
-    return this.usersService.updateProfile(user.userId, { pushToken });
+    if (typeof pushToken !== 'string' || !pushToken || pushToken.length > 4096) {
+      throw new BadRequestException('Push token is required');
+    }
+    await this.usersService.setPushToken(user.userId, pushToken);
+    return { success: true };
   }
 
   @UseGuards(JwtAuthGuard)

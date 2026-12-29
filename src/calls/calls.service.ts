@@ -14,6 +14,10 @@ import { v4 as uuidv4 } from 'uuid';
 import { BroadcastsService } from '../broadcasts/broadcasts.service'; // To reuse generateAgoraToken
 import { ChatGateway } from '../chat/chat.gateway';
 import { ConversationsService } from '../chat/conversations.service';
+import { UsersService } from '../users/users.service';
+import { FirebaseService } from '../firebase/firebase.service';
+
+const RING_TIMEOUT_MS = 45_000;
 
 @Injectable()
 export class CallsService {
@@ -24,13 +28,15 @@ export class CallsService {
     private broadcastsService: BroadcastsService,
     private chatGateway: ChatGateway,
     private conversationsService: ConversationsService,
+    private usersService: UsersService,
+    private firebaseService: FirebaseService,
   ) {}
 
   @Interval(10_000)
   async expireRingingCalls() {
     try {
       const stale = await this.callModel.find({
-        status: 'ringing', createdAt: { $lte: new Date(Date.now() - 45_000) },
+        status: 'ringing', createdAt: { $lte: new Date(Date.now() - RING_TIMEOUT_MS) },
       });
       for (const call of stale) {
         const expired = await this.callModel.findOneAndUpdate(
@@ -81,7 +87,7 @@ export class CallsService {
 
     for (const ec of existingCalls) {
       // If a call has been ringing for more than 45s without answer, auto-end it
-      if (ec.status === 'ringing' && now - new Date((ec as any).createdAt).getTime() > 45000) {
+      if (ec.status === 'ringing' && now - new Date((ec as any).createdAt).getTime() > RING_TIMEOUT_MS) {
         ec.status = 'ended';
         ec.endedAt = new Date();
         await ec.save();
@@ -118,8 +124,27 @@ export class CallsService {
     await savedCall.populate('caller', 'username displayName avatarUrl');
 
     this.chatGateway.emitToUser(calleeId, 'incomingCall', savedCall);
+    // The socket only reaches an open app. Do not hold the caller up for FCM.
+    void this.pushIncomingCall(savedCall, calleeId);
 
     return savedCall;
+  }
+
+  private async pushIncomingCall(call: Call, calleeId: string): Promise<void> {
+    try {
+      const callee = await this.usersService.findById(calleeId);
+      if (!callee?.pushToken) return;
+      const caller = call.caller as unknown as { displayName?: string; username?: string };
+      await this.firebaseService.sendPushNotification(
+        callee.pushToken,
+        caller.displayName || caller.username || 'Vox Fans',
+        call.type === 'video' ? 'Incoming video call' : 'Incoming voice call',
+        { type: 'incoming_call', callId: String(call._id) },
+        { urgentForMs: RING_TIMEOUT_MS },
+      );
+    } catch (error) {
+      this.logger.error('Could not push the incoming call', error);
+    }
   }
 
   async answerCall(callId: string, userId: string): Promise<Call> {
@@ -141,7 +166,7 @@ export class CallsService {
     }
 
     const savedCall = await this.callModel.findOneAndUpdate(
-      { _id: callId, status: 'ringing', createdAt: { $gt: new Date(Date.now() - 45_000) } },
+      { _id: callId, status: 'ringing', createdAt: { $gt: new Date(Date.now() - RING_TIMEOUT_MS) } },
       { $set: { status: 'active', startedAt: new Date() } }, { returnDocument: 'after' },
     );
     if (!savedCall) throw new ConflictException('The call is no longer ringing');

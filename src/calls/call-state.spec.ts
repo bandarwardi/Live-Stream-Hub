@@ -13,7 +13,7 @@ describe('Call state transitions', () => {
       findOneAndUpdate: jest.fn().mockResolvedValue(null),
     };
     const gateway = { emitToUser: jest.fn() };
-    const service = new CallsService(model as any, {} as any, gateway as any, {} as any);
+    const service = new CallsService(model as any, {} as any, gateway as any, {} as any, {} as any, {} as any);
     await expect(service.answerCall(callId, calleeId)).rejects.toThrow('no longer ringing');
     expect(gateway.emitToUser).not.toHaveBeenCalled();
   });
@@ -25,7 +25,7 @@ describe('Call state transitions', () => {
       findOneAndUpdate: jest.fn().mockResolvedValue(call),
     };
     const gateway = { emitToUser: jest.fn() };
-    const service = new CallsService(model as any, {} as any, gateway as any, {} as any);
+    const service = new CallsService(model as any, {} as any, gateway as any, {} as any, {} as any, {} as any);
     await service.expireRingingCalls();
     expect(gateway.emitToUser).toHaveBeenCalledWith(callerId, 'callEnded', { callId });
     expect(gateway.emitToUser).toHaveBeenCalledWith(calleeId, 'callEnded', { callId });
