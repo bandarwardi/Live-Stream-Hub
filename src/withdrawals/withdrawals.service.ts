@@ -45,7 +45,7 @@ export class WithdrawalsService {
     const [policy, owner] = await Promise.all([
       this.readPolicy(),
       this.users.findOne({ _id: userId, isDeleted: { $ne: true }, isBanned: { $ne: true } })
-        .select('diamonds +funding +payoutIdentityVerified').lean(),
+        .select('coins diamonds +funding +payoutIdentityVerified').lean(),
     ]);
     if (!owner) throw new NotFoundException('Account unavailable');
     const state = funding(owner);
@@ -203,7 +203,7 @@ export class WithdrawalsService {
   private async buildQuote(userId: string, diamonds: number, session: ClientSession | null) {
     const policy = await this.readPolicy(session);
     const owner = await this.users.findOne({ _id: userId, isDeleted: { $ne: true }, isBanned: { $ne: true } })
-      .select('diamonds +funding +payoutIdentityVerified').session(session).lean();
+      .select('coins diamonds +funding +payoutIdentityVerified').session(session).lean();
     if (!owner) throw new NotFoundException('Account unavailable');
     const state = funding(owner);
     const availableDiamonds = state.diamonds.earned ?? 0;

@@ -10,5 +10,7 @@ describe('Conversation read receipts', () => {
     await service.markAsRead('conversation', 'reader');
     expect(messages.updateMany).toHaveBeenCalledWith({ conversation: 'conversation', sender: { $ne: 'reader' }, isRead: false }, { $set: { isRead: true } });
     expect(service.onConversationRead).toHaveBeenCalledTimes(1);
+    // Reading must not move an old conversation to the top of the list.
+    expect(conversations.findByIdAndUpdate).toHaveBeenCalledWith('conversation', { $set: { 'unreadCounts.reader': 0 } }, { timestamps: false });
   });
 });

@@ -208,7 +208,7 @@ export class ConversationsService {
     const updateKey = `unreadCounts.${userId}`;
     await this.conversationModel.findByIdAndUpdate(conversationId, {
       $set: { [updateKey]: 0 },
-    });
+    }, { timestamps: false }); // The list is sorted by updatedAt, and reading is not new activity.
     if (result.modifiedCount > 0) this.onConversationRead?.(conversationId, userId);
   }
 }
