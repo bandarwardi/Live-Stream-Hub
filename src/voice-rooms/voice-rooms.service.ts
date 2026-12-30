@@ -131,7 +131,7 @@ export class VoiceRoomsService {
     sortBy: 'viewers' | 'gifts' | 'newest' = 'viewers',
     category?: string,
     countryCode?: string,
-  ): Promise<{ data: VoiceRoom[]; total: number }> {
+  ) {
     const skip = (page - 1) * limit;
     const filter: any = { isLive: true, status: 'live', privacy: { $ne: 'private' } };
 
@@ -158,7 +158,19 @@ export class VoiceRoomsService {
       this.voiceRoomModel.countDocuments(filter).exec(),
     ]);
 
-    return { data, total };
+    const roomIds = data.map((room) => String(room._id));
+    const battles = roomIds.length
+      ? await this.voiceRoomPkModel
+          .find({ roomLocks: { $in: roomIds }, status: 'active' })
+          .select('roomA roomB')
+          .lean()
+      : [];
+    const battlingRooms = new Set(battles.flatMap((pk) => [String(pk.roomA), String(pk.roomB)]));
+
+    return {
+      data: data.map((room) => ({ ...room.toJSON(), pkActive: battlingRooms.has(String(room._id)) })),
+      total,
+    };
   }
 
   async findById(id: string): Promise<VoiceRoom> {
