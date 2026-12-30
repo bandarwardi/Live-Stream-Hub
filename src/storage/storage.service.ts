@@ -81,6 +81,18 @@ export class StorageService {
     }
   }
 
+  /** The name of a file this server stored in the folder, or null for any other address. */
+  storedFileName(url: unknown, folder: string): string | null {
+    if (typeof url !== 'string' || !URL.canParse(url)) return null;
+    const [, root, area, name, ...rest] = new URL(url).pathname.split('/');
+    return root === 'storage' && area === folder && !rest.length && /^[0-9a-f-]{36}\.[a-z0-9]{1,10}$/.test(name ?? '') ? name : null;
+  }
+
+  /** Unlike the helpers below this reports a failure, so account deletion can try again. */
+  async deleteFile(folder: string, name: string): Promise<void> {
+    await this.s3Client.send(new DeleteObjectCommand({ Bucket: this.bucketName, Key: `${folder}/${name}` }));
+  }
+
   async deleteRoomCover(url: string): Promise<void> {
     try {
       const pathname = new URL(url).pathname;

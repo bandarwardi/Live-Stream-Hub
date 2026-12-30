@@ -56,7 +56,9 @@ export class AuthController {
   @HttpCode(HttpStatus.OK)
   @Put('complete-profile')
   completeProfile(@CurrentUser() user: any, @Body() dto: CompleteProfileDto) {
-    return this.usersService.updateProfile(user.userId, dto);
+    // Older apps may still send these. They change only through their own verified or upload endpoints.
+    const { email, phone, avatarUrl, coverUrl, ...profile } = dto;
+    return this.usersService.updateProfile(user.userId, profile);
   }
 
   @UseGuards(AuthGuard('jwt-refresh'))

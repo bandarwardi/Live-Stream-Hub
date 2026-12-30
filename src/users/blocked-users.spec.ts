@@ -12,7 +12,7 @@ describe('Blocked users list', () => {
     const query = (value: any) => ({ select: jest.fn().mockReturnThis(), lean: jest.fn().mockResolvedValue(value) });
     const users = query(found);
     const model = { findById: jest.fn(() => query(viewer)), find: jest.fn(() => users) };
-    return { service: new UsersService(model as any, {} as any), model, users };
+    return { service: new UsersService(model as any, {} as any, {} as any), model, users };
   }
 
   it('returns public fields only, newest block first, without unavailable accounts', async () => {

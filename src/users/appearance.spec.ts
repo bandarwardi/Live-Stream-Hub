@@ -10,7 +10,7 @@ describe('Equipped item appearance', () => {
     const find = jest.fn(async (filter: { _id: { $in: string[] } }) =>
       filter._id.$in.includes(itemId) ? [frame] : [],
     );
-    const service = new UsersService({ db: { model: () => ({ find }) } } as any, {} as any);
+    const service = new UsersService({ db: { model: () => ({ find }) } } as any, {} as any, {} as any);
     return { service, find };
   }
 

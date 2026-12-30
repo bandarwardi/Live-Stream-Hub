@@ -14,6 +14,8 @@ import { FirebaseService } from '../firebase/firebase.service';
 import { StoreItem } from '../store/schemas/store-item.schema';
 import { InventoryItem } from '../store/schemas/inventory-item.schema';
 import { currentInventory, grantTerm, hasPendingOwnership, migrateLegacyStoreInventory, needsMigration } from '../store/inventory-migration';
+import { StorageService } from '../storage/storage.service';
+import { assertAdult } from './age';
 import type { UserRecord } from 'firebase-admin/auth';
 
 @Injectable()
@@ -23,6 +25,7 @@ export class UsersService {
   constructor(
     @InjectModel(User.name) private userModel: Model<User>,
     private firebaseService: FirebaseService,
+    private storageService: StorageService,
   ) {}
 
   async findByEmail(email: string): Promise<User | null> {
@@ -295,6 +298,7 @@ export class UsersService {
   }
 
   async updateProfile(userId: string, data: Partial<User>) {
+    if (data.birthdate !== undefined) assertAdult(data.birthdate);
     try {
       const user = await this.userModel.findById(userId);
       if (!user) throw new NotFoundException('User not found');
@@ -386,11 +390,23 @@ export class UsersService {
 
         const models = this.userModel.db.models as Record<string, Model<any>>;
         const directMessages = models.DirectMessage;
+        // The addresses are erased below, so the files have to go first.
+        await this.deleteUploads(account._id, models);
         const authoredMessageIds = directMessages
           ? await directMessages.find({ sender: account._id }).distinct('_id')
           : [];
 
+        const anonymousUsername = `deleted_${userId}`;
+        const anonymous = { username: anonymousUsername, displayName: 'Deleted account', avatarUrl: '' };
+        const anonymousAt = (path: string) => Object.fromEntries(
+          Object.entries(anonymous).map(([key, value]) => [`${path}.$[mine].${key}`, value]));
+        const mine = { arrayFilters: [{ 'mine.userId': account._id }] };
         await Promise.all([
+          models.Broadcast?.updateMany({ broadcaster: account._id }, { $set: { thumbnailUrl: null } }),
+          models.Broadcast?.updateMany({ 'pk.topGifters.userId': account._id }, { $set: anonymousAt('pk.topGifters') }, mine),
+          models.BroadcastPkBattle?.updateMany({ 'topGifters.userId': account._id }, { $set: anonymousAt('topGifters') }, mine),
+          models.VoiceRoom?.updateMany({ host: account._id }, { $set: { coverUrl: null, musicTracks: [] } }),
+          models.VoiceRoom?.updateMany({ 'seats.userId': account._id }, { $set: anonymousAt('seats') }, mine),
           models.InventoryItem?.deleteMany({ user: account._id }),
           // Withdrawals keep their own copy of the destination they were paid to.
           models.PayoutMethod?.deleteMany({ owner: account._id }),
@@ -416,7 +432,6 @@ export class UsersService {
           this.userModel.updateMany({ blockedUserIds: String(account._id) }, { $pull: { blockedUserIds: String(account._id) } }),
         ].filter(Boolean));
 
-        const anonymousUsername = `deleted_${userId}`;
         const finalizedAt = new Date();
         const result = await this.userModel.updateOne({
           _id: account._id, isDeleted: true,
@@ -446,6 +461,31 @@ export class UsersService {
     await this.userModel.updateMany({ isDeleted: true, usernameReservedUntil: { $lte: now }, originalUsername: { $ne: null } }, {
       $unset: { originalUsername: 1, usernameReservedUntil: 1 },
     }, { timestamps: false });
+  }
+
+  /** Removes the files an account uploaded, except any that another account's record still shows. */
+  private async deleteUploads(accountId: unknown, models: Record<string, Model<any>>) {
+    const uploads: Array<[Model<any> | undefined, owner: string, field: string, folder: string]> = [
+      [this.userModel, '_id', 'avatarUrl', 'avatars'],
+      [this.userModel, '_id', 'coverUrl', 'covers'],
+      [models.Broadcast, 'broadcaster', 'thumbnailUrl', 'broadcast-covers'],
+      [models.VoiceRoom, 'host', 'coverUrl', 'room-covers'],
+      [models.VoiceRoom, 'host', 'musicTracks.url', 'room-music'],
+      [models.DirectMessage, 'sender', 'mediaUrl', 'chat-media'],
+    ];
+    for (const [model, owner, field, folder] of uploads) {
+      if (!model) continue;
+      const read = async (filter: Record<string, unknown>) => (await model.distinct(field, filter))
+        .map(url => this.storageService.storedFileName(url, folder)).filter((name): name is string => !!name);
+      const names = [...new Set(await read({ [owner]: accountId }))];
+      for (let start = 0; start < names.length; start += 50) {
+        const batch = names.slice(start, start + 50);
+        const shared = new Set(await read({
+          [owner]: { $ne: accountId }, [field]: { $regex: batch.map(name => name.replace('.', '\\.')).join('|') },
+        }));
+        await Promise.all(batch.filter(name => !shared.has(name)).map(name => this.storageService.deleteFile(folder, name)));
+      }
+    }
   }
 
   async syncFirebaseLinkedProviders(userId: string, firebaseUser: UserRecord): Promise<User> {

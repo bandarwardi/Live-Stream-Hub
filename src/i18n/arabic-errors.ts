@@ -1,6 +1,8 @@
 /** Every sentence the app can receive from this server. Admin-only and configuration errors are left out. */
 export const arabicErrors: Record<string, string> = {
   'Your account is deactivated and its data will be permanently deleted after 7 days. Sign in before then to restore it.': 'حسابك معطّل وستُحذف بياناته نهائيًا بعد 7 أيام. سجّل الدخول قبل ذلك لاستعادته.',
+  'You must be at least 18 years old to use Vox Fans.': 'يجب ألا يقل عمرك عن 18 عامًا لاستخدام Vox Fans.',
+  'Enter a valid birth date.': 'أدخل تاريخ ميلاد صحيحًا.',
   'Invalid credentials': 'بيانات الدخول غير صحيحة',
   'Invalid Firebase token': 'انتهت صلاحية تسجيل الدخول. سجّل الدخول مرة أخرى.',
   'Firebase token is required': 'تعذّر تسجيل الدخول. حاول مرة أخرى.',

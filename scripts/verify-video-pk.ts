@@ -28,6 +28,7 @@ import { TransactionsService } from '../src/transactions/transactions.service';
 import { User, UserSchema } from '../src/users/schemas/user.schema';
 import type { FirebaseService } from '../src/firebase/firebase.service';
 import { UsersService } from '../src/users/users.service';
+import { StorageService } from '../src/storage/storage.service';
 import { VoiceRoom, VoiceRoomSchema } from '../src/voice-rooms/schemas/voice-room.schema';
 
 async function freePort() {
@@ -57,7 +58,7 @@ async function verify(db: Connection) {
   await Promise.all(Object.values(db.models).map(model => model.init()));
 
   const settings = new SettingsService(SettingModel);
-  const broadcasts = new BroadcastsService(BroadcastModel, new ConfigService(), new UsersService(UserModel, {} as FirebaseService), settings);
+  const broadcasts = new BroadcastsService(BroadcastModel, new ConfigService(), new UsersService(UserModel, {} as FirebaseService, {} as StorageService), settings);
   const admin = new PkAdminService(BattleModel, AuditModel, MetricModel, settings, broadcasts);
   const earnings = new EarningsService(UserModel, EarningModel, ReviewModel, settings, {} as NotificationsService);
   const transactions = new TransactionsService(earnings, LedgerModel);

@@ -13,7 +13,7 @@ describe('Push token ownership', () => {
       updateMany: jest.fn(async () => { calls.push('release'); }),
       updateOne: jest.fn(async () => { calls.push('assign'); }),
     };
-    await new UsersService(model as any, {} as any).setPushToken(userId, 'device');
+    await new UsersService(model as any, {} as any, {} as any).setPushToken(userId, 'device');
     expect(model.updateMany).toHaveBeenCalledWith({ pushToken: 'device', _id: { $ne: userId } }, { $set: { pushToken: null } });
     expect(model.updateOne).toHaveBeenCalledWith({ _id: userId }, { $set: { pushToken: 'device' } });
     expect(calls).toEqual(['release', 'assign']);
