@@ -6,6 +6,8 @@ import {
   HttpStatus,
 } from '@nestjs/common';
 import { Request, Response } from 'express';
+import { errorText } from '../../i18n/error-text';
+import { LANGUAGE_HEADER, readLanguage } from '../../i18n/language';
 
 @Catch()
 export class HttpExceptionFilter implements ExceptionFilter {
@@ -42,7 +44,7 @@ export class HttpExceptionFilter implements ExceptionFilter {
 
     response.status(status).json({
       statusCode: status,
-      message: message,
+      message: errorText(message, readLanguage(request.headers?.[LANGUAGE_HEADER])),
       error: error,
       timestamp: new Date().toISOString(),
       path: request.url,

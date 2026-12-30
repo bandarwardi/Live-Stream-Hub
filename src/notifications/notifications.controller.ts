@@ -1,6 +1,7 @@
 import {
   Controller,
   Get,
+  Headers,
   Post,
   Patch,
   Delete,
@@ -13,6 +14,7 @@ import { NotificationsService } from './notifications.service';
 import { BroadcastNotificationDto } from './dto/broadcast-notification.dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { AdminAuthGuard } from '../auth/guards/admin-auth.guard';
+import { LANGUAGE_HEADER, readLanguage } from '../i18n/language';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 
 @Controller('notifications')
@@ -25,6 +27,7 @@ export class NotificationsController {
     @CurrentUser() user: any,
     @Query('page') page?: string,
     @Query('limit') limit?: string,
+    @Headers(LANGUAGE_HEADER) language?: string,
   ) {
     const pageNum = parseInt(page || '1', 10);
     const limitNum = parseInt(limit || '20', 10);
@@ -32,6 +35,7 @@ export class NotificationsController {
       user.userId,
       pageNum,
       limitNum,
+      readLanguage(language),
     );
   }
 

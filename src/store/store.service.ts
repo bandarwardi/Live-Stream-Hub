@@ -293,7 +293,8 @@ export class StoreService {
       title: 'You received a store item',
       message: `${senderName} sent you ${transaction.giftName || inventory.name}. It is now in My items.`,
       data: {
-        action: 'open_store_gift', itemId: String(transaction.referenceId || inventory.itemId),
+        action: 'open_store_gift', itemName: transaction.giftName || inventory.name,
+        itemId: String(transaction.referenceId || inventory.itemId),
         inventoryItemId: String(inventory._id),
       },
     }, `store-gift-notice:${operationId}`);
@@ -631,7 +632,7 @@ export class StoreService {
           recipientId: String(item.user), type: NotificationType.STORE_ITEM_EXPIRING,
           title: 'Store item expiring soon',
           message: item.name + ' expires in ' + remaining + (remaining === 1 ? ' day.' : ' days.') + ' Renew it from My items.',
-          data: { action: 'renew_store_item', itemId: item.itemId, inventoryItemId: String(item._id),
+          data: { action: 'renew_store_item', itemName: item.name, itemId: item.itemId, inventoryItemId: String(item._id),
             expiresAt: expiry.toISOString(), daysRemaining: remaining },
         }, 'store-expiry:' + item._id + ':' + expiry.getTime() + ':' + milestone);
         await this.inventoryModel.updateOne(filter, { $addToSet: { notifiedExpirationDays: milestone } });

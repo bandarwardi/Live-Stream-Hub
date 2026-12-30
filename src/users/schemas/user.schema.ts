@@ -1,4 +1,5 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
+import type { Language } from '../../i18n/language';
 import { Document, Schema as MongooseSchema } from 'mongoose';
 
 @Schema({ timestamps: true })
@@ -162,6 +163,10 @@ export class User extends Document {
   @Prop({ default: null })
   pushToken: string;
 
+  /** Set by the app; empty for older versions, whose notifications stay in English. */
+  @Prop({ type: String, enum: ['ar', 'en'] })
+  language?: Language;
+
   @Prop({ default: false })
   isOnline: boolean;
 
@@ -188,6 +193,7 @@ UserSchema.set('toJSON', {
     delete (ret as any).hashedRefreshToken;
     delete (ret as any).refreshTokenFamily;
     delete (ret as any).blockedUserIds;
+    delete (ret as any).language;
     return ret;
   },
 });

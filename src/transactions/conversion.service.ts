@@ -177,7 +177,7 @@ export class ConversionService {
       await this.notifications.createAndSendOnce({
         recipientId: user, type: NotificationType.DIAMONDS_CONVERTED, title: 'Conversion complete',
         message: diamonds + ' diamonds converted to ' + coins + ' coins.',
-        data: { action: 'conversion_receipt', requestId, accountId: user },
+        data: { action: 'conversion_receipt', requestId, accountId: user, diamonds, coins },
       }, 'conversion:' + op);
     }
     await this.ledger.updateOne({ _id: op, type: 'conversion' }, { $set: { notificationSentAt: new Date() } });

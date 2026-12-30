@@ -17,6 +17,8 @@ import { CreateNotificationDto } from './dto/create-notification.dto';
 import { BroadcastNotificationDto } from './dto/broadcast-notification.dto';
 import { UsersService } from '../users/users.service';
 import { FirebaseService } from '../firebase/firebase.service';
+import type { Language } from '../i18n/language';
+import { noticeText } from '../i18n/notification-text';
 
 @Injectable()
 export class NotificationsService {
@@ -161,10 +163,16 @@ export class NotificationsService {
       .populate('sender', 'username displayName avatarUrl')
       .exec();
 
+    const recipientUser = await this.usersService.findById(dto.recipientId).catch(() => null);
+    const text = noticeText(
+      { type: dto.type, title: dto.title, message: dto.message, data: dto.data, sender: populated?.sender },
+      recipientUser?.language,
+    );
+
     // 1. Real-time emit via Socket
     try {
       if (this.onNotificationCreated && populated) {
-        this.onNotificationCreated(populated.toJSON());
+        this.onNotificationCreated({ ...populated.toJSON(), ...text });
       }
     } catch (err) {
       this.logger.error('Failed to emit realtime notification:', err);
@@ -172,7 +180,6 @@ export class NotificationsService {
 
     // 2. Push Notification via FCM
     try {
-      const recipientUser = await this.usersService.findById(dto.recipientId);
       if (recipientUser && recipientUser.pushToken) {
         const pushData: Record<string, string> = {
           type: dto.type || NotificationType.SYSTEM,
@@ -186,8 +193,8 @@ export class NotificationsService {
         if (dto.data) pushData.extra = JSON.stringify(dto.data);
         await this.firebaseService.sendPushNotification(
           recipientUser.pushToken,
-          dto.title,
-          dto.message,
+          text.title,
+          text.message,
           pushData,
         );
       }
@@ -205,8 +212,9 @@ export class NotificationsService {
     userId: string,
     page: number = 1,
     limit: number = 20,
+    language?: Language,
   ): Promise<{
-    notifications: NotificationDocument[];
+    notifications: Array<Record<string, any>>;
     total: number;
     unreadCount: number;
     page: number;
@@ -234,7 +242,10 @@ export class NotificationsService {
     ]);
 
     return {
-      notifications,
+      notifications: notifications.map((item) => {
+        const notice = item.toJSON();
+        return { ...notice, ...noticeText(notice, language) };
+      }),
       total,
       unreadCount,
       page,

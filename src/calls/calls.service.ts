@@ -15,6 +15,7 @@ import { BroadcastsService } from '../broadcasts/broadcasts.service'; // To reus
 import { ChatGateway } from '../chat/chat.gateway';
 import { ConversationsService } from '../chat/conversations.service';
 import { UsersService } from '../users/users.service';
+import { callText } from '../i18n/notification-text';
 import { FirebaseService } from '../firebase/firebase.service';
 
 const RING_TIMEOUT_MS = 45_000;
@@ -138,7 +139,7 @@ export class CallsService {
       await this.firebaseService.sendPushNotification(
         callee.pushToken,
         caller.displayName || caller.username || 'Vox Fans',
-        call.type === 'video' ? 'Incoming video call' : 'Incoming voice call',
+        callText(call.type, callee.language),
         { type: 'incoming_call', callId: String(call._id) },
         { urgentForMs: RING_TIMEOUT_MS },
       );

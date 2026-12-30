@@ -9,7 +9,7 @@ import {
   WsException,
 } from '@nestjs/websockets';
 import { Server, Socket } from 'socket.io';
-import { HttpException, UseGuards, Logger } from '@nestjs/common';
+import { HttpException, UseGuards, UseInterceptors, Logger } from '@nestjs/common';
 import { WsJwtGuard } from './guards/ws-jwt.guard';
 import { ChatService } from './chat.service';
 import { BroadcastsService } from '../broadcasts/broadcasts.service';
@@ -22,15 +22,24 @@ import { VoiceRoomsService } from '../voice-rooms/voice-rooms.service';
 import { comparePkContributions, TransactionsService } from '../transactions/transactions.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { NotificationType } from '../notifications/schemas/notification.schema';
+import { errorText } from '../i18n/error-text';
+import { readLanguage } from '../i18n/language';
+import { messagePreview } from '../i18n/notification-text';
+import { SocketLanguageInterceptor } from '../i18n/socket-language.interceptor';
 import { Types } from 'mongoose';
 import { randomUUID } from 'crypto';
 
+@UseInterceptors(SocketLanguageInterceptor)
 @WebSocketGateway({ cors: { origin: '*' } })
 export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
   @WebSocketServer()
   server: Server;
 
   private readonly logger = new Logger(ChatGateway.name);
+
+  private emitError(client: Socket, message: string) {
+    client.emit('error', errorText(message, readLanguage(client.handshake.auth?.language)));
+  }
 
   // Keep track of rate limits: socketId -> lastMessageTimestamp
   private rateLimits = new Map<string, number>();
@@ -500,7 +509,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       return { status: 'joined', broadcastId };
     } catch (error) {
       this.logger.error(`Join room failed: ${error.message}`);
-      client.emit('error', error.message);
+      this.emitError(client, error.message);
     }
   }
 
@@ -567,7 +576,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       return { status: 'sent' };
     } catch (error) {
       this.logger.error(`Send message failed: ${error.message}`);
-      client.emit('error', error.message);
+      this.emitError(client, error.message);
     }
   }
 
@@ -717,6 +726,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
           data: {
             broadcastId,
             giftId: verifiedGift.id,
+            giftName: verifiedGift.name,
             coins: verifiedPrice,
           },
         })
@@ -1067,7 +1077,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
         this.conversationsService as any
       ).conversationModel.findById(conversationId);
       if (!conversation) {
-        client.emit('error', 'Conversation not found');
+        this.emitError(client, 'Conversation not found');
         return { status: 'error', message: 'Conversation not found' };
       }
 
@@ -1075,7 +1085,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
         (p) => p.toString() === user.userId,
       );
       if (!isParticipant) {
-        client.emit('error', 'Unauthorized to join this conversation');
+        this.emitError(client, 'Unauthorized to join this conversation');
         return { status: 'error', message: 'Unauthorized' };
       }
 
@@ -1087,7 +1097,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
 
       return { status: 'joined', conversationId };
     } catch (error) {
-      client.emit('error', error.message);
+      this.emitError(client, error.message);
     }
   }
 
@@ -1126,7 +1136,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       }
 
       if (!payload.conversationId || !Types.ObjectId.isValid(payload.conversationId)) {
-        client.emit('error', 'Invalid conversation ID');
+        this.emitError(client, 'Invalid conversation ID');
         return { status: 'error', message: 'Invalid conversation ID' };
       }
 
@@ -1135,7 +1145,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
         this.conversationsService as any
       ).conversationModel.findById(payload.conversationId);
       if (!conversation) {
-        client.emit('error', 'Conversation not found');
+        this.emitError(client, 'Conversation not found');
         return { status: 'error', message: 'Conversation not found' };
       }
 
@@ -1143,7 +1153,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
         (p) => p.toString() === user.userId,
       );
       if (!isParticipant) {
-        client.emit('error', 'You are not a participant of this conversation');
+        this.emitError(client, 'You are not a participant of this conversation');
         return { status: 'error', message: 'Not a participant' };
       }
 
@@ -1216,12 +1226,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
 
           if (!isRecipientInRoom) {
             // Send push notification
-            let body = payload.text || '';
-            if (payload.type === 'image') body = '📸 Sent you an image';
-            if (payload.type === 'video') body = '🎥 Sent you a video';
-            if (payload.type === 'audio') body = '🎵 Sent you a voice message';
-            if (payload.type === 'gift')
-              body = `🎁 Sent you a gift: ${payload.giftData?.name}`;
+            const body = messagePreview(payload.type, payload.text || '', payload.giftData?.name, recipient.language);
 
             await this.firebaseService.sendPushNotification(
               recipient.pushToken,
@@ -1241,7 +1246,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       this.logger.error(`Send DM failed: ${error.message}`);
       if (committed) return committed;
       if (payload?.type === 'gift') return this.giftError(error);
-      client.emit('error', error.message);
+      this.emitError(client, error.message);
       return { status: 'error', message: error.message };
     }
   }
@@ -1349,7 +1354,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       return { status: 'joined', roomId };
     } catch (error) {
       this.logger.error(`Join voice room failed: ${error.message}`);
-      client.emit('error', error.message);
+      this.emitError(client, error.message);
       return { status: 'error', message: error.message };
     }
   }
@@ -1410,7 +1415,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       return { status: 'requested', request };
     } catch (error) {
       this.logger.error(`Request seat failed: ${error.message}`);
-      client.emit('error', error.message);
+      this.emitError(client, error.message);
     }
   }
 
@@ -1437,7 +1442,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
 
       return { status: 'cancelled' };
     } catch (error) {
-      client.emit('error', error.message);
+      this.emitError(client, error.message);
     }
   }
 
@@ -1626,7 +1631,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       );
       return { status: 'left', seats: updatedSeats };
     } catch (error) {
-      client.emit('error', error.message);
+      this.emitError(client, error.message);
     }
   }
 
@@ -1939,7 +1944,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       return { status: 'sent' };
     } catch (error) {
       this.logger.error(`Send voice room message failed: ${error.message}`);
-      client.emit('error', error.message);
+      this.emitError(client, error.message);
     }
   }
 
@@ -1954,7 +1959,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       await this.voiceRoomsService.endRoom(roomId, user.userId, 'host_ended');
       return { status: 'ended' };
     } catch (error) {
-      client.emit('error', error.message);
+      this.emitError(client, error.message);
     }
   }
 

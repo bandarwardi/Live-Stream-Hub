@@ -17,6 +17,7 @@ import {
   Inject,
   forwardRef,
 } from '@nestjs/common';
+import { readLanguage } from '../i18n/language';
 import { UsersService } from './users.service';
 import { FollowsService } from '../follows/follows.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
@@ -122,6 +123,15 @@ export class UsersController {
       throw new BadRequestException('Push token is required');
     }
     await this.usersService.setPushToken(user.userId, pushToken);
+    return { success: true };
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Patch('language')
+  async updateLanguage(@CurrentUser() user: any, @Body('language') value: unknown) {
+    const language = readLanguage(value);
+    if (!language) throw new BadRequestException('Unsupported language');
+    await this.usersService.setLanguage(user.userId, language);
     return { success: true };
   }
 

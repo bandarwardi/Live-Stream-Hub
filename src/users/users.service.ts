@@ -9,6 +9,7 @@ import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import { Cron } from '@nestjs/schedule';
 import { User } from './schemas/user.schema';
+import type { Language } from '../i18n/language';
 import { FirebaseService } from '../firebase/firebase.service';
 import { StoreItem } from '../store/schemas/store-item.schema';
 import { InventoryItem } from '../store/schemas/inventory-item.schema';
@@ -283,6 +284,10 @@ export class UsersService {
       { $set: { pushToken: null } },
     );
     await this.userModel.updateOne({ _id: userId }, { $set: { pushToken } });
+  }
+
+  async setLanguage(userId: string, language: Language): Promise<void> {
+    await this.userModel.updateOne({ _id: userId }, { $set: { language } });
   }
 
   async clearPushToken(userId: string): Promise<void> {
