@@ -37,12 +37,21 @@ export class WsJwtGuard implements CanActivate {
           : authHeader;
 
       const secret = this.configService.get<string>('JWT_ACCESS_SECRET');
-      const payload = this.jwtService.verify(token, { secret });
+      // The handshake token never changes while a socket stays open, so its expiry
+      // only matters until the connection is authenticated.
+      const connectedUserId = client.data?.user?.userId;
+      const payload = this.jwtService.verify(token, {
+        secret,
+        ignoreExpiration: !!connectedUserId,
+      });
+      if (connectedUserId && connectedUserId !== payload.sub) {
+        throw new WsException('Unauthorized: Token does not match connection');
+      }
 
-      // Check if user exists
+      // Checked on every message: an open socket can outlive a ban or deletion.
       const user = await this.usersService.findById(payload.sub);
-      if (!user) {
-        throw new WsException('Unauthorized: User not found');
+      if (!user || user.isDeleted || user.isBanned) {
+        throw new WsException('Unauthorized: User account is unavailable');
       }
 
       // Attach user to socket data for easy access later

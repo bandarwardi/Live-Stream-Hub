@@ -299,7 +299,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       const secret = this.configService.get<string>('JWT_ACCESS_SECRET');
       const payload = this.jwtService.verify(token, { secret });
       const user = await this.usersService.findById(payload.sub);
-      if (!user) {
+      if (!user || user.isDeleted || user.isBanned) {
         client.disconnect();
         return;
       }
